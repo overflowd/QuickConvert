@@ -1,0 +1,8 @@
+{
+  "menu.convert_to": "Dönüştür",
+  "menu.settings": "Ayarlar...",
+  "settings.title": "QuickConvert Ayarları",
+  "notify.done": "Dönüştürme tamamlandı",
+  "notify.failed": "Dönüştürme başarısız",
+  "notify.downloading": "Motor indiriliyor..."
+}

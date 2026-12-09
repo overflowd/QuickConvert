@@ -1,0 +1,8 @@
+{
+  "menu.convert_to": "Convert to",
+  "menu.settings": "Settings...",
+  "settings.title": "QuickConvert Settings",
+  "notify.done": "Conversion complete",
+  "notify.failed": "Conversion failed",
+  "notify.downloading": "Downloading engine..."
+}

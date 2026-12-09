@@ -1,0 +1,8 @@
+[package]
+name = "qc-engines"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+qc-core = { path = "../qc-core" }

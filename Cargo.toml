@@ -1,0 +1,19 @@
+[workspace]
+members = [
+    "crates/qc-core",
+    "crates/qc-engines",
+    "crates/qc-shell",
+    "crates/qc-app",
+]
+resolver = "2"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true
+opt-level = "s"

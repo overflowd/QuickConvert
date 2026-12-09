@@ -1,0 +1,45 @@
+{
+  "version": 1,
+  "engines": [
+    {
+      "id": "ffmpeg",
+      "display_name": "FFmpeg",
+      "version": "7.1",
+      "url": "https://github.com/quickconvert/engines/releases/download/v1/ffmpeg-7.1-win64-gpl-essential.zip",
+      "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+      "approx_size_mb": 35,
+      "executable_rel_path": "bin/ffmpeg.exe",
+      "license": "GPL-3.0"
+    },
+    {
+      "id": "libreoffice",
+      "display_name": "LibreOffice Portable",
+      "version": "24.8.3",
+      "url": "https://github.com/quickconvert/engines/releases/download/v1/libreoffice-24.8.3-win64-portable.zip",
+      "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+      "approx_size_mb": 140,
+      "executable_rel_path": "program/soffice.exe",
+      "license": "MPL-2.0"
+    },
+    {
+      "id": "pdf_renderer",
+      "display_name": "Poppler PDF Renderer",
+      "version": "24.08.0",
+      "url": "https://github.com/quickconvert/engines/releases/download/v1/poppler-24.08.0-win64.zip",
+      "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+      "approx_size_mb": 18,
+      "executable_rel_path": "bin/pdftoppm.exe",
+      "license": "GPL-2.0"
+    },
+    {
+      "id": "imagemagick",
+      "display_name": "ImageMagick",
+      "version": "7.1.1-41",
+      "url": "https://github.com/quickconvert/engines/releases/download/v1/imagemagick-7.1.1-41-portable-Q16-x64.zip",
+      "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+      "approx_size_mb": 45,
+      "executable_rel_path": "magick.exe",
+      "license": "ImageMagick"
+    }
+  ]
+}

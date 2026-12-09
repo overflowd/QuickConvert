@@ -1,0 +1,14 @@
+[package]
+name = "qc-app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "quickconvert"
+path = "src/main.rs"
+
+[dependencies]
+qc-core = { path = "../qc-core" }
+qc-engines = { path = "../qc-engines" }
+qc-shell = { path = "../qc-shell" }
