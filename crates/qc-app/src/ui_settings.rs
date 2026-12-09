@@ -12,9 +12,11 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const EMBEDDED_ICO: &[u8] = include_bytes!("../assets/quickconvert.ico");
+const STATUS_INFO_TTL: Duration = Duration::from_secs(4);
+const STATUS_ERROR_TTL: Duration = Duration::from_secs(5);
 
 /// Returns the maximum number of format target entries allowed in the context submenu
 /// while respecting Windows Explorer's 16-item cap.
@@ -135,6 +137,12 @@ struct ActiveDownload {
     handle: Option<std::thread::JoinHandle<()>>,
 }
 
+struct StatusBanner {
+    text: String,
+    is_error: bool,
+    expires_at: Instant,
+}
+
 struct SettingsApp {
     config_path: PathBuf,
     config: AppConfig,
@@ -146,7 +154,7 @@ struct SettingsApp {
     engine_statuses: Vec<EngineStatus>,
     installed_office: InstalledOffice,
     downloads: HashMap<EngineId, ActiveDownload>,
-    status_message: Option<(String, bool)>,
+    status_message: Option<StatusBanner>,
 }
 
 impl SettingsApp {
@@ -171,6 +179,29 @@ impl SettingsApp {
             installed_office,
             downloads: HashMap::new(),
             status_message: None,
+        }
+    }
+
+    fn set_status(&mut self, text: impl Into<String>, is_error: bool) {
+        let ttl = if is_error {
+            STATUS_ERROR_TTL
+        } else {
+            STATUS_INFO_TTL
+        };
+        self.status_message = Some(StatusBanner {
+            text: text.into(),
+            is_error,
+            expires_at: Instant::now() + ttl,
+        });
+    }
+
+    fn clear_expired_status(&mut self, now: Instant, ctx: Option<&egui::Context>) {
+        if let Some(banner) = &self.status_message {
+            if now >= banner.expires_at {
+                self.status_message = None;
+            } else if let Some(ctx) = ctx {
+                ctx.request_repaint_after(banner.expires_at.saturating_duration_since(now));
+            }
         }
     }
 
@@ -207,14 +238,14 @@ impl SettingsApp {
                 }
                 match result {
                     Ok(_) => {
-                        self.status_message = Some((
-                            format!("{}: {}", engine_id_label(engine_id), self.catalog.t("settings.engines.installed")),
+                        let installed = self.catalog.t("settings.engines.installed");
+                        self.set_status(
+                            format!("{}: {installed}", engine_id_label(engine_id)),
                             false,
-                        ));
+                        );
                     }
                     Err(err) => {
-                        self.status_message =
-                            Some((format!("{}: {err}", engine_id_label(engine_id)), true));
+                        self.set_status(format!("{}: {err}", engine_id_label(engine_id)), true);
                     }
                 }
             }
@@ -346,52 +377,51 @@ impl SettingsApp {
 
     fn save_and_apply(&mut self) {
         if let Err(err) = self.validate_all_custom_targets() {
-            self.status_message = Some((err, true));
+            self.set_status(err, true);
             return;
         }
 
         let new_catalog = LocaleCatalog::resolve(self.config.language, self.os_locale.as_deref());
         if let Err(err) = self.config.save_to(&self.config_path) {
-            self.status_message = Some((format!("Save failed: {err}"), true));
+            self.set_status(format!("Save failed: {err}"), true);
             return;
         }
 
         let exe_path = match std::env::current_exe() {
             Ok(p) => p,
             Err(err) => {
-                self.status_message = Some((format!("Saved config, but exe lookup failed: {err}"), true));
+                self.set_status(format!("Saved config, but exe lookup failed: {err}"), true);
                 return;
             }
         };
 
         let mgr = RegistryMenuManager::production(RegistryMenuManager::default_tracking_file());
         if let Err(err) = mgr.register(&exe_path, &self.config, &new_catalog) {
-            self.status_message = Some((format!("Saved config, registry update failed: {err}"), true));
+            self.set_status(format!("Saved config, registry update failed: {err}"), true);
             return;
         }
 
         self.catalog = new_catalog;
-        self.status_message = Some((self.catalog.t("settings.status.saved"), false));
+        let saved = self.catalog.t("settings.status.saved");
+        self.set_status(saved, false);
     }
 
     fn register_menu_now(&mut self) {
         let exe_path = match std::env::current_exe() {
             Ok(p) => p,
             Err(err) => {
-                self.status_message = Some((format!("Failed to locate executable: {err}"), true));
+                self.set_status(format!("Failed to locate executable: {err}"), true);
                 return;
             }
         };
         let mgr = RegistryMenuManager::production(RegistryMenuManager::default_tracking_file());
         match mgr.register(&exe_path, &self.config, &self.catalog) {
             Ok(count) => {
-                self.status_message = Some((
-                    format!("{} ({count})", self.catalog.t("settings.status.registered")),
-                    false,
-                ));
+                let registered = self.catalog.t("settings.status.registered");
+                self.set_status(format!("{registered} ({count})"), false);
             }
             Err(err) => {
-                self.status_message = Some((format!("Register failed: {err}"), true));
+                self.set_status(format!("Register failed: {err}"), true);
             }
         }
     }
@@ -400,11 +430,11 @@ impl SettingsApp {
         let mgr = RegistryMenuManager::production(RegistryMenuManager::default_tracking_file());
         match mgr.unregister() {
             Ok(_) => {
-                self.status_message =
-                    Some((self.catalog.t("settings.status.unregistered"), false));
+                let unregistered = self.catalog.t("settings.status.unregistered");
+                self.set_status(unregistered, false);
             }
             Err(err) => {
-                self.status_message = Some((format!("Unregister failed: {err}"), true));
+                self.set_status(format!("Unregister failed: {err}"), true);
             }
         }
     }
@@ -689,7 +719,7 @@ impl SettingsApp {
 
         for status in &self.engine_statuses {
             egui::Frame::group(ui.style()).show(ui, |ui| {
-                ui.horizontal(|ui| {
+                ui.horizontal_top(|ui| {
                     let controls_w = if self.downloads.contains_key(&status.spec.id) {
                         220.0
                     } else {
@@ -697,7 +727,7 @@ impl SettingsApp {
                     };
                     let text_w = (ui.available_width() - controls_w).max(180.0);
 
-                    ui.allocate_ui_with_layout(
+                    let text_resp = ui.allocate_ui_with_layout(
                         egui::vec2(text_w, 0.0),
                         egui::Layout::top_down(egui::Align::Min),
                         |ui| {
@@ -736,33 +766,43 @@ impl SettingsApp {
                         },
                     );
 
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if let Some(dl) = self.downloads.get(&status.spec.id) {
-                            if ui
-                                .button(self.catalog.t("settings.engines.cancel"))
+                    let card_h = text_resp
+                        .response
+                        .rect
+                        .height()
+                        .max(ui.spacing().interact_size.y);
+                    let right_w = ui.available_width().max(0.0);
+                    ui.allocate_ui_with_layout(
+                        egui::vec2(right_w, card_h),
+                        egui::Layout::right_to_left(egui::Align::Center),
+                        |ui| {
+                            if let Some(dl) = self.downloads.get(&status.spec.id) {
+                                if ui
+                                    .button(self.catalog.t("settings.engines.cancel"))
+                                    .clicked()
+                                {
+                                    dl.cancel.store(true, Ordering::Relaxed);
+                                }
+                                ui.add(
+                                    egui::ProgressBar::new(dl.fraction)
+                                        .desired_width(140.0)
+                                        .show_percentage(),
+                                );
+                            } else if status.installed {
+                                if ui
+                                    .button(self.catalog.t("settings.engines.remove"))
+                                    .clicked()
+                                {
+                                    remove_req = Some(status.spec.id);
+                                }
+                            } else if ui
+                                .button(self.catalog.t("settings.engines.download"))
                                 .clicked()
                             {
-                                dl.cancel.store(true, Ordering::Relaxed);
+                                download_req = Some(status.spec.id);
                             }
-                            ui.add(
-                                egui::ProgressBar::new(dl.fraction)
-                                    .desired_width(140.0)
-                                    .show_percentage(),
-                            );
-                        } else if status.installed {
-                            if ui
-                                .button(self.catalog.t("settings.engines.remove"))
-                                .clicked()
-                            {
-                                remove_req = Some(status.spec.id);
-                            }
-                        } else if ui
-                            .button(self.catalog.t("settings.engines.download"))
-                            .clicked()
-                        {
-                            download_req = Some(status.spec.id);
-                        }
-                    });
+                        },
+                    );
                 });
             });
             ui.add_space(4.0);
@@ -778,7 +818,7 @@ impl SettingsApp {
                     self.status_message = None;
                 }
                 Err(err) => {
-                    self.status_message = Some((format!("Remove failed: {err}"), true));
+                    self.set_status(format!("Remove failed: {err}"), true);
                 }
             }
         }
@@ -799,7 +839,7 @@ impl SettingsApp {
                     self.save_and_apply();
                 }
 
-                if let Some((msg, is_error)) = &self.status_message {
+                if let Some(banner) = &self.status_message {
                     let remaining_w = ui.available_width().max(0.0);
                     if remaining_w > 0.0 {
                         ui.allocate_ui_with_layout(
@@ -807,8 +847,8 @@ impl SettingsApp {
                             egui::Layout::left_to_right(egui::Align::Center),
                             |ui| {
                                 ui.set_max_width(remaining_w);
-                                let mut text = egui::RichText::new(msg);
-                                if *is_error {
+                                let mut text = egui::RichText::new(&banner.text);
+                                if banner.is_error {
                                     text = text.color(ui.visuals().error_fg_color);
                                 }
                                 ui.add(egui::Label::new(text).truncate());
@@ -840,6 +880,7 @@ impl eframe::App for SettingsApp {
             self.cancel_and_join_downloads();
         }
         self.poll_downloads(ui.ctx());
+        self.clear_expired_status(Instant::now(), Some(ui.ctx()));
 
         egui::Panel::top("settings_tabs").show(ui, |ui| {
             ui.add_space(4.0);
@@ -1056,10 +1097,11 @@ mod tests {
             engine_statuses: Vec::new(),
             installed_office: InstalledOffice::default(),
             downloads: HashMap::new(),
-            status_message: Some((
-                "FFmpeg: checksum mismatch: expected 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef, got fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210".to_string(),
-                true,
-            )),
+            status_message: Some(StatusBanner {
+                text: "FFmpeg: checksum mismatch: expected 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef, got fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210".to_string(),
+                is_error: true,
+                expires_at: Instant::now() + STATUS_ERROR_TTL,
+            }),
         };
 
         let ctx = egui::Context::default();
@@ -1183,5 +1225,86 @@ mod tests {
             assert_ne!(tr_text, key, "missing TR translation for {key}");
             assert_ne!(en_text, tr_text, "TR translation should differ from EN for {key}");
         }
+    }
+
+    #[test]
+    fn status_banner_auto_clears_after_expiry() {
+        let dir = tempfile::tempdir().unwrap();
+        let manager = Arc::new(EngineManager::new(
+            dir.path().join("engines"),
+            "http://127.0.0.1:9/unused.json".into(),
+        ));
+        let mut app = SettingsApp {
+            config_path: dir.path().join("config.json"),
+            config: AppConfig::default(),
+            os_locale: None,
+            catalog: LocaleCatalog::resolve(LanguageMode::English, None),
+            active_tab: SettingsTab::Engines,
+            selected_source_format: Format::Jpg,
+            engine_manager: manager,
+            engine_statuses: Vec::new(),
+            installed_office: InstalledOffice::default(),
+            downloads: HashMap::new(),
+            status_message: None,
+        };
+
+        app.set_status("FFmpeg: download cancelled", true);
+        assert!(app.status_message.is_some());
+        let expires_at = app.status_message.as_ref().unwrap().expires_at;
+
+        app.clear_expired_status(expires_at - Duration::from_millis(50), None);
+        assert!(app.status_message.is_some(), "banner should remain before expiry");
+
+        app.clear_expired_status(expires_at + Duration::from_millis(1), None);
+        assert!(app.status_message.is_none(), "banner must auto-clear once expired");
+    }
+
+    #[test]
+    fn engine_cards_stay_compact_across_frames() {
+        let dir = tempfile::tempdir().unwrap();
+        let manager = Arc::new(EngineManager::new(
+            dir.path().join("engines"),
+            "http://127.0.0.1:9/unused.json".into(),
+        ));
+        let statuses = manager.status_all();
+        assert_eq!(statuses.len(), 4);
+        let mut app = SettingsApp {
+            config_path: dir.path().join("config.json"),
+            config: AppConfig::default(),
+            os_locale: None,
+            catalog: LocaleCatalog::resolve(LanguageMode::English, None),
+            active_tab: SettingsTab::Engines,
+            selected_source_format: Format::Jpg,
+            engine_manager: manager,
+            engine_statuses: statuses,
+            installed_office: InstalledOffice::default(),
+            downloads: HashMap::new(),
+            status_message: None,
+        };
+
+        let ctx = egui::Context::default();
+        let mut content_h = 0.0;
+        for _ in 0..10 {
+            let raw_input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(680.0, 540.0),
+                )),
+                ..Default::default()
+            };
+            let mut full_output = ctx.run_ui(raw_input, |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    let resp = ui.vertical(|ui| {
+                        app.render_engines_tab(ui);
+                    });
+                    content_h = resp.response.rect.height();
+                });
+            });
+            full_output.textures_delta.clear();
+        }
+        assert!(
+            content_h < 460.0,
+            "engines tab cards unexpectedly expanded vertically: {content_h}"
+        );
     }
 }
