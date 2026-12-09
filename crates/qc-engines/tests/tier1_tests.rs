@@ -776,4 +776,161 @@ fn archive_roundtrip_and_plain_gz_vs_tar_gz_sniffing() {
         "got {err:?}"
     );
     assert_eq!(dir_entries(evil_dir.path()), vec!["evil.zip"]);
+
+    // NTFS ADS (`file.txt:ads`) and nested drive prefixes (`C:/D:/evil.txt`) must be rejected
+    for (zip_name, member_name) in [
+        ("ads.zip", "file.txt:ads"),
+        ("nested_drive.zip", "C:/D:/evil.txt"),
+    ] {
+        let case_dir = TempDir::new().unwrap();
+        let bad_zip = case_dir.path().join(zip_name);
+        {
+            let file = File::create(&bad_zip).unwrap();
+            let mut writer = zip::ZipWriter::new(file);
+            let opts = zip::write::SimpleFileOptions::default();
+            writer.start_file(member_name, opts).unwrap();
+            writer.write_all(b"x").unwrap();
+            writer.finish().unwrap();
+        }
+        let err = conv
+            .convert(&make_job(bad_zip, Format::Tar), &cancel, &|_| {})
+            .unwrap_err();
+        assert!(
+            matches!(err, ConversionError::InvalidInput(_)),
+            "expected InvalidInput for {member_name}, got {err:?}"
+        );
+        assert_eq!(dir_entries(case_dir.path()), vec![zip_name]);
+    }
+}
+
+#[test]
+fn truncated_html_with_unclosed_angle_bracket_terminates_cleanly() {
+    let conv = Tier1DataConverter;
+    let tmp = TempDir::new().unwrap();
+    let cancel = AtomicBool::new(false);
+
+    for (idx, (html, expected_txt)) in [
+        ("<div>hello <", "hello <"),
+        ("a < b", "a < b"),
+        ("<p>a < b</p>", "a < b"),
+        ("<", "<"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let path = tmp.path().join(format!("unclosed_{idx}.html"));
+        std::fs::write(&path, html).unwrap();
+
+        let txt_out = match conv
+            .convert(&make_job(path.clone(), Format::Txt), &cancel, &|_| {})
+            .unwrap()
+        {
+            ConversionOutput::SingleFile(p) => p,
+            other => panic!("expected SingleFile, got {other:?}"),
+        };
+        assert_eq!(
+            std::fs::read_to_string(&txt_out).unwrap().trim(),
+            expected_txt
+        );
+
+        let md_out = match conv
+            .convert(&make_job(path, Format::Md), &cancel, &|_| {})
+            .unwrap()
+        {
+            ConversionOutput::SingleFile(p) => p,
+            other => panic!("expected SingleFile, got {other:?}"),
+        };
+        assert_eq!(
+            std::fs::read_to_string(&md_out).unwrap().trim(),
+            expected_txt
+        );
+    }
+}
+
+#[test]
+fn corrupt_archive_streams_return_invalid_input_and_leave_no_temp_file() {
+    let conv = Tier1ArchiveConverter;
+    let cancel = AtomicBool::new(false);
+    let payload: Vec<u8> = (0..1024).map(|i| (i * 31 % 251) as u8).collect();
+
+    // 1. Truncated TAR mid-entry stream (valid 512-byte header, truncated data)
+    let tar_dir = TempDir::new().unwrap();
+    let corrupt_tar = tar_dir.path().join("truncated.tar");
+    {
+        let mut raw = Vec::new();
+        let mut builder = tar::Builder::new(&mut raw);
+        let mut header = tar::Header::new_gnu();
+        header.set_size(payload.len() as u64);
+        header.set_mode(0o644);
+        builder
+            .append_data(&mut header, "data.bin", payload.as_slice())
+            .unwrap();
+        builder.finish().unwrap();
+        drop(builder);
+        raw.truncate(512 + 128);
+        std::fs::write(&corrupt_tar, raw).unwrap();
+    }
+    let tar_err = conv
+        .convert(&make_job(corrupt_tar, Format::Zip), &cancel, &|_| {})
+        .unwrap_err();
+    assert!(
+        matches!(tar_err, ConversionError::InvalidInput(_)),
+        "expected InvalidInput for truncated tar, got {tar_err:?}"
+    );
+    assert_eq!(dir_entries(tar_dir.path()), vec!["truncated.tar"]);
+
+    // 2. Corrupt 7Z packed LZMA2 entry stream (valid start/end headers, flipped payload bytes)
+    let sz_dir = TempDir::new().unwrap();
+    let seed_zip = sz_dir.path().join("seed.zip");
+    {
+        let file = File::create(&seed_zip).unwrap();
+        let mut writer = zip::ZipWriter::new(file);
+        let opts = zip::write::SimpleFileOptions::default();
+        writer.start_file("data.bin", opts).unwrap();
+        writer.write_all(&payload).unwrap();
+        writer.finish().unwrap();
+    }
+    let valid_7z = match conv
+        .convert(
+            &make_job(seed_zip.clone(), Format::SevenZ),
+            &cancel,
+            &|_| {},
+        )
+        .unwrap()
+    {
+        ConversionOutput::SingleFile(p) => p,
+        other => panic!("expected SingleFile, got {other:?}"),
+    };
+    let mut sz_bytes = std::fs::read(&valid_7z).unwrap();
+    for b in &mut sz_bytes[34..46] {
+        *b ^= 0xFF;
+    }
+    let corrupt_7z_dir = TempDir::new().unwrap();
+    let corrupt_7z = corrupt_7z_dir.path().join("corrupt.7z");
+    std::fs::write(&corrupt_7z, &sz_bytes).unwrap();
+    let sz_err = conv
+        .convert(&make_job(corrupt_7z, Format::Tar), &cancel, &|_| {})
+        .unwrap_err();
+    assert!(
+        matches!(sz_err, ConversionError::InvalidInput(_)),
+        "expected InvalidInput for corrupt 7z stream, got {sz_err:?}"
+    );
+    assert_eq!(dir_entries(corrupt_7z_dir.path()), vec!["corrupt.7z"]);
+
+    // 3. Corrupt ZIP deflate stream (valid central directory, corrupted deflate payload)
+    let mut zip_bytes = std::fs::read(&seed_zip).unwrap();
+    for b in &mut zip_bytes[42..54] {
+        *b ^= 0xFF;
+    }
+    let corrupt_zip_dir = TempDir::new().unwrap();
+    let corrupt_zip = corrupt_zip_dir.path().join("corrupt.zip");
+    std::fs::write(&corrupt_zip, &zip_bytes).unwrap();
+    let zip_err = conv
+        .convert(&make_job(corrupt_zip, Format::Tar), &cancel, &|_| {})
+        .unwrap_err();
+    assert!(
+        matches!(zip_err, ConversionError::InvalidInput(_)),
+        "expected InvalidInput for corrupt zip stream, got {zip_err:?}"
+    );
+    assert_eq!(dir_entries(corrupt_zip_dir.path()), vec!["corrupt.zip"]);
 }

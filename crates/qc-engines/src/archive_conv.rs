@@ -136,6 +136,7 @@ impl MemberStore {
     fn store_stream(
         &mut self,
         reader: &mut dyn Read,
+        map_read_to_invalid_input: bool,
         cancel: &AtomicBool,
     ) -> Result<MemberPayload, ConversionError> {
         let mut buf = [0u8; COPY_BUF_SIZE];
@@ -144,7 +145,15 @@ impl MemberStore {
 
         loop {
             check_cancelled(cancel)?;
-            let read_len = reader.read(&mut buf)?;
+            let read_len = match reader.read(&mut buf) {
+                Ok(n) => n,
+                Err(e) if map_read_to_invalid_input => {
+                    return Err(ConversionError::InvalidInput(format!(
+                        "corrupt archive entry stream: {e}"
+                    )));
+                }
+                Err(e) => return Err(ConversionError::Io(e)),
+            };
             if read_len == 0 {
                 break;
             }
@@ -181,8 +190,8 @@ fn sanitize_member_path(raw: &str) -> Result<Option<String>, ConversionError> {
     let mut normalized = raw.replace('\\', "/");
 
     let bytes = normalized.as_bytes();
-    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
-        normalized = normalized[2..].to_string();
+    if bytes.len() >= 3 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' && bytes[2] == b'/' {
+        normalized = normalized[3..].to_string();
     }
 
     let trimmed = normalized.trim_start_matches('/');
@@ -194,6 +203,14 @@ fn sanitize_member_path(raw: &str) -> Result<Option<String>, ConversionError> {
         if seg == ".." {
             return Err(ConversionError::InvalidInput(format!(
                 "unsafe archive member path traversal: {raw}"
+            )));
+        }
+        if seg
+            .chars()
+            .any(|c| matches!(c, ':' | '<' | '>' | '"' | '|' | '?' | '*') || c.is_control())
+        {
+            return Err(ConversionError::InvalidInput(format!(
+                "unsafe characters in archive member path: {raw}"
             )));
         }
         segments.push(seg);
@@ -269,14 +286,7 @@ fn read_zip_members(
                 payload: MemberPayload::Dir,
             });
         } else {
-            let payload = store
-                .store_stream(&mut entry, cancel)
-                .map_err(|e| match e {
-                    ConversionError::Io(io_err) => {
-                        ConversionError::InvalidInput(format!("corrupt ZIP entry: {io_err}"))
-                    }
-                    other => other,
-                })?;
+            let payload = store.store_stream(&mut entry, true, cancel)?;
             members.push(ArchiveMember {
                 path: clean_path,
                 is_dir: false,
@@ -328,7 +338,7 @@ fn read_sevenz_members(
                 payload: MemberPayload::Dir,
             });
         } else {
-            match store.store_stream(entry_reader, cancel) {
+            match store.store_stream(entry_reader, true, cancel) {
                 Ok(payload) => members.push(ArchiveMember {
                     path: clean_path,
                     is_dir: false,
@@ -386,7 +396,7 @@ fn read_tar_members<R: Read>(
                 payload: MemberPayload::Dir,
             });
         } else {
-            let payload = store.store_stream(&mut entry, cancel)?;
+            let payload = store.store_stream(&mut entry, true, cancel)?;
             members.push(ArchiveMember {
                 path: clean_path,
                 is_dir: false,
@@ -437,7 +447,7 @@ fn read_gz_or_tar_gz_members(
     }
 
     let entry_name = derive_plain_gz_entry_name(source_path)?;
-    let payload = store.store_stream(&mut spooled, cancel)?;
+    let payload = store.store_stream(&mut spooled, false, cancel)?;
     Ok(vec![ArchiveMember {
         path: entry_name,
         is_dir: false,
@@ -666,4 +676,39 @@ fn copy_with_cancel(
         writer.write_all(&buf[..n])?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::sanitize_member_path;
+    use qc_core::converter::ConversionError;
+
+    #[test]
+    fn sanitize_member_path_rejects_ads_and_nested_drive_letters() {
+        assert_eq!(
+            sanitize_member_path(r"C:\win\ok.txt").unwrap().as_deref(),
+            Some("win/ok.txt")
+        );
+        assert_eq!(
+            sanitize_member_path("/leading/ok.txt").unwrap().as_deref(),
+            Some("leading/ok.txt")
+        );
+
+        for evil in [
+            "file.txt:ads",
+            "sub/file.txt:Zone.Identifier",
+            "C:/D:/evil.txt",
+            r"C:C:\foo",
+            "C:relative.txt",
+            "../../etc/passwd",
+            "bad<name>|?*.txt",
+            "bad\0name.txt",
+        ] {
+            let err = sanitize_member_path(evil).unwrap_err();
+            assert!(
+                matches!(err, ConversionError::InvalidInput(_)),
+                "expected InvalidInput for {evil:?}, got {err:?}"
+            );
+        }
+    }
 }

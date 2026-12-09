@@ -265,6 +265,11 @@ fn html_convert_tokens(html: &str, as_markdown: bool) -> String {
                 }
             }
             if let Some(rel_end) = html[i + 1..].find('>') {
+                if let Some(inner_lt) = html[i + 1..i + 1 + rel_end].find('<') {
+                    append_html_text(&html[i..i + 1 + inner_lt], in_pre, &mut out);
+                    i += 1 + inner_lt;
+                    continue;
+                }
                 let raw_tag = html[i + 1..i + 1 + rel_end].trim();
                 i += 1 + rel_end + 1;
 
@@ -306,27 +311,33 @@ fn html_convert_tokens(html: &str, as_markdown: bool) -> String {
                 );
                 continue;
             }
+            append_html_text(&html[i..], in_pre, &mut out);
+            break;
         }
 
         let next_lt = html[i..].find('<').map_or(html.len(), |p| i + p);
-        let decoded = decode_html_entities(&html[i..next_lt]);
-        if in_pre {
-            out.push_str(&decoded);
-        } else {
-            for ch in decoded.chars() {
-                if matches!(ch, '\n' | '\r' | '\t' | ' ') {
-                    if !out.ends_with(' ') && !out.ends_with('\n') && !out.is_empty() {
-                        out.push(' ');
-                    }
-                } else {
-                    out.push(ch);
-                }
-            }
-        }
+        append_html_text(&html[i..next_lt], in_pre, &mut out);
         i = next_lt;
     }
 
     normalize_trailing_newline(&out)
+}
+
+fn append_html_text(chunk: &str, in_pre: bool, out: &mut String) {
+    let decoded = decode_html_entities(chunk);
+    if in_pre {
+        out.push_str(&decoded);
+    } else {
+        for ch in decoded.chars() {
+            if matches!(ch, '\n' | '\r' | '\t' | ' ') {
+                if !out.ends_with(' ') && !out.ends_with('\n') && !out.is_empty() {
+                    out.push(' ');
+                }
+            } else {
+                out.push(ch);
+            }
+        }
+    }
 }
 
 fn handle_html_tag(
