@@ -12,3 +12,8 @@ path = "src/main.rs"
 qc-core = { path = "../qc-core" }
 qc-engines = { path = "../qc-engines" }
 qc-shell = { path = "../qc-shell" }
+eframe = { version = "0.38", default-features = false, features = ["glow", "default_fonts", "system_fonts"] }
+windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging"] }
+
+[dev-dependencies]
+tempfile = "3"

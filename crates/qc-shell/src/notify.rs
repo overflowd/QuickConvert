@@ -405,7 +405,7 @@ mod tests {
         let tr = LocaleCatalog::resolve(LanguageMode::SystemDefault, Some("tr-TR"));
         assert_eq!(
             tray_menu_labels(&tr),
-            ("Ayarlar...".to_string(), "Quit".to_string())
+            ("Ayarlar...".to_string(), "Çıkış".to_string())
         );
 
         assert_eq!(WindowsToastNotifier::default().app_id, APP_USER_MODEL_ID);

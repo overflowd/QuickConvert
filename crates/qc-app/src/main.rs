@@ -1,7 +1,435 @@
-fn main() {
-    let _ = (
-        qc_core::core_version(),
-        qc_engines::core_version(),
-        qc_shell::core_version(),
-    );
+#![windows_subsystem = "windows"]
+
+mod cli;
+mod ui_progress;
+mod ui_settings;
+
+use crate::cli::{parse_args, CliCommand};
+use crate::ui_progress::ProgressMessage;
+use qc_core::config::{AppConfig, VisibilityMode};
+use qc_core::converter::ConversionJob;
+use qc_core::format::Format;
+use qc_core::i18n::LocaleCatalog;
+use qc_core::output::{move_to_recycle_bin, ConversionOutput};
+use qc_engines::{EngineManager, EngineRouter, RouterEvent};
+use qc_shell::{
+    aggregate_invocation, max_parallelism_for, run_batch, BatchConfig, BatchRole,
+    NotificationPolicy, Notifier, RegistryMenuManager, ToastKind, TrayAction, TrayHandle,
+    WindowsToastNotifier,
+};
+use std::path::PathBuf;
+use std::process::{Command, ExitCode};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{mpsc, Arc};
+use std::time::{Duration, Instant};
+use windows_sys::Win32::UI::WindowsAndMessaging::{
+    DispatchMessageW, PeekMessageW, TranslateMessage, MSG, PM_REMOVE,
+};
+
+const PROGRESS_TOAST_INTERVAL_MS: u64 = 500;
+
+fn main() -> ExitCode {
+    let command = match parse_args(std::env::args()) {
+        Ok(cmd) => cmd,
+        Err(_) => return ExitCode::FAILURE,
+    };
+
+    match command {
+        CliCommand::Settings => {
+            if ui_settings::open_settings_window(AppConfig::default_config_path()).is_ok() {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::FAILURE
+            }
+        }
+        CliCommand::Register => run_register(),
+        CliCommand::Unregister => run_unregister(),
+        CliCommand::Convert { target, path } => run_convert(target, path),
+    }
+}
+
+fn resolve_catalog(config: &AppConfig) -> LocaleCatalog {
+    let os_locale = LocaleCatalog::detect_windows_locale();
+    LocaleCatalog::resolve(config.language, os_locale.as_deref())
+}
+
+fn run_register() -> ExitCode {
+    let config = AppConfig::load_from(&AppConfig::default_config_path());
+    let catalog = resolve_catalog(&config);
+    let Ok(exe_path) = std::env::current_exe() else {
+        return ExitCode::FAILURE;
+    };
+    let manager = RegistryMenuManager::production(RegistryMenuManager::default_tracking_file());
+    match manager.register(&exe_path, &config, &catalog) {
+        Ok(_) => ExitCode::SUCCESS,
+        Err(_) => ExitCode::FAILURE,
+    }
+}
+
+fn run_unregister() -> ExitCode {
+    let manager = RegistryMenuManager::production(RegistryMenuManager::default_tracking_file());
+    match manager.unregister() {
+        Ok(_) => ExitCode::SUCCESS,
+        Err(_) => ExitCode::FAILURE,
+    }
+}
+
+fn run_convert(target: Format, path: PathBuf) -> ExitCode {
+    let config = AppConfig::load_from(&AppConfig::default_config_path());
+    let catalog = resolve_catalog(&config);
+
+    let paths = match aggregate_invocation(target.extension(), path.clone(), &BatchConfig::default()) {
+        Ok(BatchRole::DelegatedToCoordinator) => return ExitCode::SUCCESS,
+        Ok(BatchRole::Coordinator(paths)) => paths,
+        Err(_) => vec![path],
+    };
+
+    let engine_manager = Arc::new(EngineManager::default_manager());
+    let router = Arc::new(EngineRouter::new(&config, engine_manager));
+
+    let max_workers = paths
+        .iter()
+        .find_map(|p| {
+            Format::from_path(p).and_then(|src| router.required_engine(src, target).ok())
+        })
+        .map_or(1, max_parallelism_for);
+
+    match config.visibility {
+        VisibilityMode::TaskbarProgress => {
+            run_with_progress_window(paths, target, max_workers, &config, catalog, router)
+        }
+        VisibilityMode::Silent | VisibilityMode::SystemTray => {
+            run_headless_batch(paths, target, max_workers, &config, &catalog, &router)
+        }
+    }
+}
+
+fn run_with_progress_window(
+    paths: Vec<PathBuf>,
+    target: Format,
+    max_workers: usize,
+    config: &AppConfig,
+    catalog: LocaleCatalog,
+    router: Arc<EngineRouter>,
+) -> ExitCode {
+    let total = paths.len();
+    let quality = config.quality;
+    let recycle_original = config.recycle_original;
+    let cancel = Arc::new(AtomicBool::new(false));
+    let worker_cancel = Arc::clone(&cancel);
+    let (tx, rx) = mpsc::channel();
+    let title = catalog.t("progress.title");
+
+    let worker = std::thread::spawn(move || -> bool {
+        let _ = tx.send(ProgressMessage::Total(total));
+        let item_counter = AtomicUsize::new(0);
+
+        let results = run_batch(paths, max_workers, &worker_cancel, |src| {
+            let idx = item_counter.fetch_add(1, Ordering::Relaxed);
+            let name = src
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| src.display().to_string());
+            let _ = tx.send(ProgressMessage::ItemStarted { index: idx, name });
+
+            let job = ConversionJob {
+                source: src.to_path_buf(),
+                target,
+                quality,
+                recycle_original,
+            };
+
+            let res = router.convert(&job, &worker_cancel, &|event| match event {
+                RouterEvent::EngineDownloadStarted { engine } => {
+                    let _ = tx.send(ProgressMessage::EngineDownloading {
+                        engine,
+                        fraction: 0.0,
+                    });
+                }
+                RouterEvent::EngineDownloadProgress { engine, fraction } => {
+                    let _ = tx.send(ProgressMessage::EngineDownloading { engine, fraction });
+                }
+                RouterEvent::ConversionProgress(_) => {}
+            });
+
+            if res.is_ok() && recycle_original {
+                let _ = move_to_recycle_bin(src);
+            }
+
+            let _ = tx.send(ProgressMessage::ItemFinished {
+                index: idx,
+                output: res.as_ref().map(Clone::clone).map_err(|e| e.to_string()),
+            });
+            res
+        });
+
+        let mut succeeded = 0usize;
+        let mut failed = 0usize;
+        let mut last_output = None;
+        for (_, res) in results {
+            match res {
+                Ok(out) => {
+                    succeeded += 1;
+                    last_output = Some(output_target_path(&out));
+                }
+                Err(_) => failed += 1,
+            }
+        }
+
+        let _ = tx.send(ProgressMessage::AllDone {
+            succeeded,
+            failed,
+            last_output,
+        });
+        failed == 0
+    });
+
+    let ui_ok = ui_progress::run_progress_window(title, rx, cancel).is_ok();
+    let worker_ok = worker.join().unwrap_or(false);
+    if ui_ok && worker_ok {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    }
+}
+
+fn run_headless_batch(
+    paths: Vec<PathBuf>,
+    target: Format,
+    max_workers: usize,
+    config: &AppConfig,
+    catalog: &LocaleCatalog,
+    router: &EngineRouter,
+) -> ExitCode {
+    let tray = TrayHandle::create_if_enabled(config.visibility, catalog);
+    let policy = NotificationPolicy {
+        visibility: config.visibility,
+        notify_on_short_success: config.notify_on_short_success,
+    };
+    let notifier = WindowsToastNotifier::default();
+    let cancel = Arc::new(AtomicBool::new(false));
+    let started = Instant::now();
+    let total = paths.len().max(1);
+    let completed = AtomicUsize::new(0);
+    let download_notified = AtomicBool::new(false);
+    let last_progress_toast_ms = AtomicU64::new(0);
+
+    let execute = || {
+        run_batch(paths, max_workers, &cancel, |src| {
+            let job = ConversionJob {
+                source: src.to_path_buf(),
+                target,
+                quality: config.quality,
+                recycle_original: config.recycle_original,
+            };
+
+            let res = router.convert(&job, &cancel, &|event| {
+                let elapsed_ms = started.elapsed().as_millis() as u64;
+                match event {
+                    RouterEvent::EngineDownloadStarted { .. } => {
+                        if !download_notified.swap(true, Ordering::Relaxed) {
+                            policy.notify(
+                                &notifier,
+                                "QuickConvert",
+                                &catalog.t("notify.downloading"),
+                                ToastKind::Info,
+                                elapsed_ms,
+                            );
+                        }
+                    }
+                    RouterEvent::EngineDownloadProgress { fraction, .. } => {
+                        maybe_notify_progress(
+                            &policy,
+                            &notifier,
+                            &last_progress_toast_ms,
+                            &catalog.t("notify.downloading"),
+                            fraction,
+                            elapsed_ms,
+                        );
+                    }
+                    RouterEvent::ConversionProgress(fraction) => {
+                        let done = completed.load(Ordering::Relaxed);
+                        let batch_fraction =
+                            ((done as f32) + fraction.clamp(0.0, 1.0)) / total as f32;
+                        maybe_notify_progress(
+                            &policy,
+                            &notifier,
+                            &last_progress_toast_ms,
+                            &catalog.t("progress.converting"),
+                            batch_fraction,
+                            elapsed_ms,
+                        );
+                    }
+                }
+            });
+
+            completed.fetch_add(1, Ordering::Relaxed);
+            if res.is_ok() && config.recycle_original {
+                let _ = move_to_recycle_bin(src);
+            }
+            res
+        })
+    };
+
+    let results = if tray.is_active() {
+        let done = AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            let handle = scope.spawn(|| {
+                let out = execute();
+                done.store(true, Ordering::Release);
+                out
+            });
+            while !done.load(Ordering::Acquire) {
+                pump_win32_messages();
+                poll_tray_actions(&tray, &cancel);
+                let done_count = completed.load(Ordering::Relaxed);
+                tray.set_tooltip(&format!("QuickConvert ({done_count}/{total})"));
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            handle.join().unwrap_or_default()
+        })
+    } else {
+        execute()
+    };
+
+    let mut succeeded = 0usize;
+    let mut failed = 0usize;
+    let mut first_error = None;
+    for (_, res) in results {
+        match res {
+            Ok(_) => succeeded += 1,
+            Err(err) => {
+                failed += 1;
+                if first_error.is_none() {
+                    first_error = Some(err.to_string());
+                }
+            }
+        }
+    }
+
+    let elapsed_ms = started.elapsed().as_millis() as u64;
+    if failed == 0 && succeeded > 0 {
+        policy.notify(
+            &notifier,
+            "QuickConvert",
+            &catalog.t("notify.done"),
+            ToastKind::Success,
+            elapsed_ms,
+        );
+    } else if failed > 0 {
+        let body = match first_error {
+            Some(err) => format!("{}: {err}", catalog.t("notify.failed")),
+            None => catalog.t("notify.failed"),
+        };
+        policy.notify(
+            &notifier,
+            "QuickConvert",
+            &body,
+            ToastKind::Error,
+            elapsed_ms,
+        );
+    }
+
+    if failed == 0 {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    }
+}
+
+fn pump_win32_messages() {
+    // SAFETY: `msg` is stack-allocated and `PeekMessageW` processes queued thread messages
+    // so `tray-icon` receives mouse and menu events while converting in `SystemTray` mode.
+    unsafe {
+        let mut msg: MSG = std::mem::zeroed();
+        while PeekMessageW(&mut msg, std::ptr::null_mut(), 0, 0, PM_REMOVE) != 0 {
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    }
+}
+
+fn maybe_notify_progress(
+    policy: &NotificationPolicy,
+    notifier: &dyn Notifier,
+    last_toast_ms: &AtomicU64,
+    body: &str,
+    fraction: f32,
+    elapsed_ms: u64,
+) {
+    let kind = ToastKind::Progress { fraction };
+    if !policy.should_emit(kind, elapsed_ms) {
+        return;
+    }
+    let prev = last_toast_ms.load(Ordering::Relaxed);
+    if elapsed_ms.saturating_sub(prev) >= PROGRESS_TOAST_INTERVAL_MS
+        && last_toast_ms
+            .compare_exchange(prev, elapsed_ms, Ordering::Relaxed, Ordering::Relaxed)
+            .is_ok()
+    {
+        notifier.send("QuickConvert", body, kind);
+    }
+}
+
+fn poll_tray_actions(tray: &TrayHandle, cancel: &AtomicBool) {
+    while let Some(action) = tray.try_recv_action() {
+        match action {
+            TrayAction::Quit => {
+                cancel.store(true, Ordering::Relaxed);
+            }
+            TrayAction::OpenSettings => {
+                if let Ok(exe) = std::env::current_exe() {
+                    let _ = Command::new(exe).arg("settings").spawn();
+                }
+            }
+        }
+    }
+}
+
+fn output_target_path(output: &ConversionOutput) -> PathBuf {
+    match output {
+        ConversionOutput::SingleFile(path) => path.clone(),
+        ConversionOutput::Directory { dir, files } => {
+            files.first().cloned().unwrap_or_else(|| dir.clone())
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use qc_core::config::LanguageMode;
+
+    #[test]
+    fn headless_batch_converts_files_in_silent_mode_without_ui() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("sample.json");
+        std::fs::write(&src, br#"{"name":"QuickConvert","ok":true}"#).unwrap();
+
+        let config = AppConfig {
+            visibility: VisibilityMode::Silent,
+            language: LanguageMode::English,
+            ..Default::default()
+        };
+        let catalog = LocaleCatalog::resolve(config.language, None);
+        let manager = Arc::new(EngineManager::new(
+            dir.path().join("engines"),
+            "http://127.0.0.1:0/engines.json".to_string(),
+        ));
+        let router = EngineRouter::new(&config, manager);
+
+        let code = run_headless_batch(
+            vec![src],
+            Format::Yaml,
+            2,
+            &config,
+            &catalog,
+            &router,
+        );
+        assert_eq!(code, ExitCode::SUCCESS);
+        let out_yaml = dir.path().join("sample.yaml");
+        assert!(out_yaml.is_file());
+        let text = std::fs::read_to_string(out_yaml).unwrap();
+        assert!(text.contains("QuickConvert"));
+    }
 }

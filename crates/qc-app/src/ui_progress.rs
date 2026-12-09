@@ -1,0 +1,415 @@
+use crate::ui_settings::load_window_icon;
+use eframe::egui;
+use qc_core::config::AppConfig;
+use qc_core::converter::EngineId;
+use qc_core::i18n::LocaleCatalog;
+use qc_core::output::ConversionOutput;
+use qc_engines::CREATE_NO_WINDOW;
+use std::collections::BTreeSet;
+use std::os::windows::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{Receiver, TryRecvError};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+const AUTO_CLOSE_DELAY: Duration = Duration::from_millis(800);
+const REPAINT_POLL_INTERVAL: Duration = Duration::from_millis(50);
+
+/// Progress updates streamed from the background conversion coordinator into the taskbar window.
+#[derive(Debug, Clone)]
+pub enum ProgressMessage {
+    Total(usize),
+    EngineDownloading {
+        engine: EngineId,
+        fraction: f32,
+    },
+    ItemStarted {
+        index: usize,
+        name: String,
+    },
+    ItemFinished {
+        index: usize,
+        output: Result<ConversionOutput, String>,
+    },
+    AllDone {
+        succeeded: usize,
+        failed: usize,
+        last_output: Option<PathBuf>,
+    },
+}
+
+/// Opens the compact taskbar progress window until conversion finishes or the user closes it.
+pub fn run_progress_window(
+    title: String,
+    rx: Receiver<ProgressMessage>,
+    cancel: Arc<AtomicBool>,
+) -> Result<(), String> {
+    let config = AppConfig::load_from(&AppConfig::default_config_path());
+    let os_locale = LocaleCatalog::detect_windows_locale();
+    let catalog = LocaleCatalog::resolve(config.language, os_locale.as_deref());
+
+    let mut viewport = egui::ViewportBuilder::default()
+        .with_title(title.clone())
+        .with_inner_size([420.0, 200.0])
+        .with_min_inner_size([360.0, 180.0]);
+    if let Some(icon) = load_window_icon() {
+        viewport = viewport.with_icon(Arc::new(icon));
+    }
+
+    let options = eframe::NativeOptions {
+        viewport,
+        centered: true,
+        persist_window: false,
+        ..Default::default()
+    };
+
+    eframe::run_native(
+        &title,
+        options,
+        Box::new(move |cc| {
+            cc.egui_ctx
+                .options_mut(|o| o.theme_preference = egui::ThemePreference::System);
+            Ok(Box::new(ProgressApp::new(catalog, rx, cancel)))
+        }),
+    )
+    .map_err(|e| format!("failed to open progress window: {e}"))
+}
+
+struct ProgressApp {
+    catalog: LocaleCatalog,
+    rx: Receiver<ProgressMessage>,
+    cancel: Arc<AtomicBool>,
+    total: usize,
+    completed_indices: BTreeSet<usize>,
+    succeeded: usize,
+    failed: usize,
+    current_index: usize,
+    current_item: Option<String>,
+    downloading: Option<(EngineId, f32)>,
+    last_output: Option<PathBuf>,
+    errors: Vec<String>,
+    done: bool,
+    done_at: Option<Instant>,
+    cancel_requested: bool,
+}
+
+impl ProgressApp {
+    fn new(
+        catalog: LocaleCatalog,
+        rx: Receiver<ProgressMessage>,
+        cancel: Arc<AtomicBool>,
+    ) -> Self {
+        Self {
+            catalog,
+            rx,
+            cancel,
+            total: 0,
+            completed_indices: BTreeSet::new(),
+            succeeded: 0,
+            failed: 0,
+            current_index: 0,
+            current_item: None,
+            downloading: None,
+            last_output: None,
+            errors: Vec::new(),
+            done: false,
+            done_at: None,
+            cancel_requested: false,
+        }
+    }
+
+    fn drain_messages(&mut self) {
+        loop {
+            match self.rx.try_recv() {
+                Ok(msg) => self.apply_message(msg),
+                Err(TryRecvError::Empty) => break,
+                Err(TryRecvError::Disconnected) => {
+                    if !self.done {
+                        self.done = true;
+                        self.done_at = Some(Instant::now());
+                        let completed = self.completed_indices.len();
+                        if completed < self.total && self.failed == 0 {
+                            self.failed = self.total.saturating_sub(completed);
+                            self.errors.push("conversion worker stopped unexpectedly".to_string());
+                        }
+                    }
+                    break;
+                }
+            }
+        }
+    }
+
+    fn apply_message(&mut self, msg: ProgressMessage) {
+        match msg {
+            ProgressMessage::Total(n) => {
+                self.total = n;
+            }
+            ProgressMessage::EngineDownloading { engine, fraction } => {
+                let clamped = if fraction.is_finite() {
+                    fraction.clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                self.downloading = Some((engine, clamped));
+            }
+            ProgressMessage::ItemStarted { index, name } => {
+                self.downloading = None;
+                self.current_index = index;
+                self.current_item = Some(name);
+            }
+            ProgressMessage::ItemFinished { index, output } => {
+                if self.completed_indices.insert(index) {
+                    match output {
+                        Ok(out) => {
+                            self.succeeded += 1;
+                            self.last_output = Some(output_target_path(&out));
+                        }
+                        Err(err) => {
+                            self.failed += 1;
+                            self.errors.push(err);
+                        }
+                    }
+                }
+            }
+            ProgressMessage::AllDone {
+                succeeded,
+                failed,
+                last_output,
+            } => {
+                self.succeeded = succeeded;
+                self.failed = failed;
+                if let Some(path) = last_output {
+                    self.last_output = Some(path);
+                }
+                self.downloading = None;
+                self.current_item = None;
+                self.done = true;
+                self.done_at = Some(Instant::now());
+            }
+        }
+    }
+}
+
+impl eframe::App for ProgressApp {
+    fn clear_color(&self, visuals: &egui::Visuals) -> [f32; 4] {
+        visuals.window_fill().to_normalized_gamma_f32()
+    }
+
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        self.drain_messages();
+
+        if ui.ctx().input(|i| i.viewport().close_requested()) && !self.done {
+            self.cancel.store(true, Ordering::Relaxed);
+            self.cancel_requested = true;
+        }
+
+        if self.done && self.failed == 0 {
+            if self
+                .done_at
+                .is_some_and(|at| at.elapsed() >= AUTO_CLOSE_DELAY)
+            {
+                ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
+            } else {
+                ui.ctx().request_repaint_after(REPAINT_POLL_INTERVAL);
+            }
+        } else if !self.done {
+            ui.ctx().request_repaint_after(REPAINT_POLL_INTERVAL);
+        }
+
+        egui::CentralPanel::default().show(ui, |ui| {
+            ui.vertical(|ui| {
+                ui.add_space(6.0);
+
+                if let Some((engine, frac)) = self.downloading {
+                    ui.label(format!(
+                        "{}: {}",
+                        self.catalog.t("progress.downloading"),
+                        engine_display_name(engine)
+                    ));
+                    ui.add_space(6.0);
+                    ui.add(egui::ProgressBar::new(frac).show_percentage());
+                } else {
+                    let status_text = if self.done {
+                        if self.failed == 0 {
+                            self.catalog.t("progress.done")
+                        } else {
+                            self.catalog.t("progress.done_errors")
+                        }
+                    } else if let Some(name) = &self.current_item {
+                        let shown_index = (self.current_index + 1).min(self.total.max(1));
+                        format!(
+                            "{} ({}/{}): {}",
+                            self.catalog.t("progress.converting"),
+                            shown_index,
+                            self.total.max(1),
+                            name
+                        )
+                    } else {
+                        self.catalog.t("progress.preparing")
+                    };
+
+                    ui.label(status_text);
+                    ui.add_space(6.0);
+
+                    let progress = if self.done {
+                        1.0
+                    } else if self.total == 0 {
+                        0.0
+                    } else {
+                        (self.completed_indices.len() as f32 / self.total as f32).clamp(0.0, 1.0)
+                    };
+                    ui.add(egui::ProgressBar::new(progress).show_percentage());
+                }
+
+                ui.add_space(8.0);
+
+                if !self.errors.is_empty() {
+                    egui::ScrollArea::vertical()
+                        .max_height(64.0)
+                        .show(ui, |ui| {
+                            for err in &self.errors {
+                                ui.colored_label(ui.visuals().error_fg_color, err);
+                            }
+                        });
+                    ui.add_space(6.0);
+                }
+
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if self.done {
+                        if self.failed > 0 && ui.button(self.catalog.t("progress.close")).clicked()
+                        {
+                            ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
+                        }
+                    } else {
+                        let label = if self.cancel_requested {
+                            self.catalog.t("progress.cancelling")
+                        } else {
+                            self.catalog.t("progress.cancel")
+                        };
+                        if ui
+                            .add_enabled(!self.cancel_requested, egui::Button::new(label))
+                            .clicked()
+                        {
+                            self.cancel.store(true, Ordering::Relaxed);
+                            self.cancel_requested = true;
+                        }
+                    }
+
+                    if let Some(output_path) = &self.last_output {
+                        if ui.button(self.catalog.t("progress.open_folder")).clicked() {
+                            let _ = open_in_explorer(output_path);
+                        }
+                    }
+                });
+            });
+        });
+    }
+}
+
+fn output_target_path(output: &ConversionOutput) -> PathBuf {
+    match output {
+        ConversionOutput::SingleFile(path) => path.clone(),
+        ConversionOutput::Directory { dir, files } => {
+            files.first().cloned().unwrap_or_else(|| dir.clone())
+        }
+    }
+}
+
+fn engine_display_name(engine: EngineId) -> &'static str {
+    match engine {
+        EngineId::Builtin => "Built-in",
+        EngineId::MsOffice => "Microsoft Office",
+        EngineId::Ffmpeg => "FFmpeg",
+        EngineId::LibreOffice => "LibreOffice",
+        EngineId::PdfRenderer => "Poppler PDF",
+        EngineId::ImageMagick => "ImageMagick",
+    }
+}
+
+/// Opens Windows Explorer selecting `path` without spawning a console window.
+pub(crate) fn open_in_explorer(path: &Path) -> std::io::Result<()> {
+    let raw = path.to_string_lossy();
+    if raw.contains('"') || raw.contains('\0') {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "path contains invalid characters",
+        ));
+    }
+    Command::new("explorer.exe")
+        .raw_arg(format!("/select,\"{raw}\""))
+        .creation_flags(CREATE_NO_WINDOW)
+        .spawn()
+        .map(|_| ())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use qc_core::config::LanguageMode;
+
+    #[test]
+    fn progress_app_tracks_batch_and_errors_cleanly() {
+        let catalog = LocaleCatalog::resolve(LanguageMode::English, None);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let mut app = ProgressApp::new(catalog, rx, cancel);
+
+        tx.send(ProgressMessage::Total(2)).unwrap();
+        tx.send(ProgressMessage::EngineDownloading {
+            engine: EngineId::Ffmpeg,
+            fraction: 1.5,
+        })
+        .unwrap();
+        app.drain_messages();
+        assert_eq!(app.total, 2);
+        assert_eq!(app.downloading, Some((EngineId::Ffmpeg, 1.0)));
+
+        tx.send(ProgressMessage::ItemStarted {
+            index: 0,
+            name: "photo.jpg".to_string(),
+        })
+        .unwrap();
+        tx.send(ProgressMessage::ItemFinished {
+            index: 0,
+            output: Ok(ConversionOutput::SingleFile(PathBuf::from(
+                r"C:\out\photo.png",
+            ))),
+        })
+        .unwrap();
+        // Duplicate index must not double count.
+        tx.send(ProgressMessage::ItemFinished {
+            index: 0,
+            output: Ok(ConversionOutput::SingleFile(PathBuf::from(
+                r"C:\out\photo.png",
+            ))),
+        })
+        .unwrap();
+        tx.send(ProgressMessage::ItemFinished {
+            index: 1,
+            output: Err("decode failed".to_string()),
+        })
+        .unwrap();
+        tx.send(ProgressMessage::AllDone {
+            succeeded: 1,
+            failed: 1,
+            last_output: None,
+        })
+        .unwrap();
+
+        app.drain_messages();
+        assert!(app.done);
+        assert_eq!(app.completed_indices.len(), 2);
+        assert_eq!(app.succeeded, 1);
+        assert_eq!(app.failed, 1);
+        assert_eq!(app.errors, vec!["decode failed".to_string()]);
+        assert_eq!(app.last_output, Some(PathBuf::from(r"C:\out\photo.png")));
+    }
+
+    #[test]
+    fn open_in_explorer_rejects_quote_and_nul_injection() {
+        assert!(open_in_explorer(Path::new(r#"C:\bad"path\file.png"#)).is_err());
+        assert!(open_in_explorer(Path::new("C:\\bad\0path\\file.png")).is_err());
+    }
+}

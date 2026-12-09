@@ -1,0 +1,889 @@
+use eframe::egui;
+use qc_core::config::{AppConfig, LanguageMode, VideoPreset, VisibilityMode};
+use qc_core::converter::EngineId;
+use qc_core::format::{
+    default_menu_targets, valid_targets, Category, Format, MAX_SUBMENU_ITEMS,
+};
+use qc_core::i18n::LocaleCatalog;
+use qc_engines::{EngineManager, EngineStatus, InstalledOffice, OfficeDetector};
+use qc_shell::RegistryMenuManager;
+use std::collections::{BTreeSet, HashMap};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Receiver, TryRecvError};
+use std::sync::Arc;
+use std::time::Duration;
+
+const EMBEDDED_ICO: &[u8] = include_bytes!("../assets/quickconvert.ico");
+
+/// Returns the maximum number of format target entries allowed in the context submenu
+/// while respecting Windows Explorer's 16-item cap.
+pub fn max_format_targets_allowed(show_settings_in_menu: bool) -> usize {
+    MAX_SUBMENU_ITEMS - if show_settings_in_menu { 2 } else { 1 }
+}
+
+/// Validates that `targets` fits within the Explorer 16-item submenu cap.
+pub fn validate_menu_selection(
+    targets: &[Format],
+    show_settings_in_menu: bool,
+) -> Result<(), usize> {
+    let max_allowed = max_format_targets_allowed(show_settings_in_menu);
+    if targets.len() <= max_allowed {
+        Ok(())
+    } else {
+        Err(max_allowed)
+    }
+}
+
+/// Decodes the embedded 32x32 DIB entry from `assets/quickconvert.ico` for window chrome icons.
+pub(crate) fn load_window_icon() -> Option<egui::IconData> {
+    if EMBEDDED_ICO.len() < 6 {
+        return None;
+    }
+    let count = u16::from_le_bytes([EMBEDDED_ICO[4], EMBEDDED_ICO[5]]) as usize;
+    if EMBEDDED_ICO.len() < 6 + count * 16 {
+        return None;
+    }
+
+    for i in 0..count {
+        let entry = &EMBEDDED_ICO[6 + i * 16..6 + (i + 1) * 16];
+        let w = if entry[0] == 0 { 256usize } else { entry[0] as usize };
+        let h = if entry[1] == 0 { 256usize } else { entry[1] as usize };
+        let bytes_in_res = u32::from_le_bytes(entry[8..12].try_into().ok()?) as usize;
+        let offset = u32::from_le_bytes(entry[12..16].try_into().ok()?) as usize;
+        let end = offset.checked_add(bytes_in_res)?;
+        let payload = EMBEDDED_ICO.get(offset..end)?;
+
+        // Prefer uncompressed 32-bit BGRA DIB entry (BITMAPINFOHEADER size == 40).
+        if payload.len() >= 40
+            && u32::from_le_bytes(payload[0..4].try_into().ok()?) == 40
+            && u16::from_le_bytes(payload[14..16].try_into().ok()?) == 32
+        {
+            let pixel_bytes = w * h * 4;
+            let pixels = payload.get(40..40 + pixel_bytes)?;
+            let mut rgba = Vec::with_capacity(pixel_bytes);
+            for y in (0..h).rev() {
+                let row = &pixels[y * w * 4..(y + 1) * w * 4];
+                for px in row.as_chunks::<4>().0 {
+                    rgba.push(px[2]);
+                    rgba.push(px[1]);
+                    rgba.push(px[0]);
+                    rgba.push(px[3]);
+                }
+            }
+            return Some(egui::IconData {
+                rgba,
+                width: w as u32,
+                height: h as u32,
+            });
+        }
+    }
+    None
+}
+
+/// Opens the `egui` Settings window for configuring QuickConvert.
+pub fn open_settings_window(config_path: PathBuf) -> Result<(), String> {
+    let config = AppConfig::load_from(&config_path);
+    let os_locale = LocaleCatalog::detect_windows_locale();
+    let catalog = LocaleCatalog::resolve(config.language, os_locale.as_deref());
+    let title = catalog.t("settings.title");
+
+    let mut viewport = egui::ViewportBuilder::default()
+        .with_title(title.clone())
+        .with_inner_size([680.0, 540.0])
+        .with_min_inner_size([560.0, 440.0]);
+    if let Some(icon) = load_window_icon() {
+        viewport = viewport.with_icon(Arc::new(icon));
+    }
+
+    let options = eframe::NativeOptions {
+        viewport,
+        centered: true,
+        persist_window: false,
+        ..Default::default()
+    };
+
+    eframe::run_native(
+        &title,
+        options,
+        Box::new(move |cc| {
+            cc.egui_ctx
+                .options_mut(|o| o.theme_preference = egui::ThemePreference::System);
+            Ok(Box::new(SettingsApp::new(config_path, config, os_locale, catalog)))
+        }),
+    )
+    .map_err(|e| format!("failed to open settings window: {e}"))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SettingsTab {
+    General,
+    ContextMenu,
+    Quality,
+    Engines,
+}
+
+enum DownloadEvent {
+    Progress(f32),
+    Finished(Result<PathBuf, String>),
+}
+
+struct ActiveDownload {
+    fraction: f32,
+    cancel: Arc<AtomicBool>,
+    rx: Receiver<DownloadEvent>,
+}
+
+struct SettingsApp {
+    config_path: PathBuf,
+    config: AppConfig,
+    os_locale: Option<String>,
+    catalog: LocaleCatalog,
+    active_tab: SettingsTab,
+    selected_source_format: Format,
+    engine_manager: Arc<EngineManager>,
+    engine_statuses: Vec<EngineStatus>,
+    installed_office: InstalledOffice,
+    downloads: HashMap<EngineId, ActiveDownload>,
+    status_message: Option<(String, bool)>,
+}
+
+impl SettingsApp {
+    fn new(
+        config_path: PathBuf,
+        config: AppConfig,
+        os_locale: Option<String>,
+        catalog: LocaleCatalog,
+    ) -> Self {
+        let engine_manager = Arc::new(EngineManager::default_manager());
+        let engine_statuses = engine_manager.status_all();
+        let installed_office = OfficeDetector::detect_installed();
+        Self {
+            config_path,
+            config,
+            os_locale,
+            catalog,
+            active_tab: SettingsTab::General,
+            selected_source_format: Format::Jpg,
+            engine_manager,
+            engine_statuses,
+            installed_office,
+            downloads: HashMap::new(),
+            status_message: None,
+        }
+    }
+
+    fn poll_downloads(&mut self, ctx: &egui::Context) {
+        let mut finished = Vec::new();
+        for (&engine_id, job) in &mut self.downloads {
+            loop {
+                match job.rx.try_recv() {
+                    Ok(DownloadEvent::Progress(frac)) => {
+                        job.fraction = frac.clamp(0.0, 1.0);
+                    }
+                    Ok(DownloadEvent::Finished(res)) => {
+                        finished.push((engine_id, res));
+                        break;
+                    }
+                    Err(TryRecvError::Empty) => break,
+                    Err(TryRecvError::Disconnected) => {
+                        finished.push((
+                            engine_id,
+                            Err("download worker exited unexpectedly".to_string()),
+                        ));
+                        break;
+                    }
+                }
+            }
+        }
+
+        if !finished.is_empty() {
+            for (engine_id, result) in finished {
+                self.downloads.remove(&engine_id);
+                match result {
+                    Ok(_) => {
+                        self.status_message = Some((
+                            format!("{}: {}", engine_id_label(engine_id), self.catalog.t("settings.engines.installed")),
+                            false,
+                        ));
+                    }
+                    Err(err) => {
+                        self.status_message =
+                            Some((format!("{}: {err}", engine_id_label(engine_id)), true));
+                    }
+                }
+            }
+            self.engine_statuses = self.engine_manager.status_all();
+        }
+
+        if !self.downloads.is_empty() {
+            ctx.request_repaint_after(Duration::from_millis(60));
+        }
+    }
+
+    fn start_download(&mut self, engine_id: EngineId, ctx: egui::Context) {
+        if self.downloads.contains_key(&engine_id) {
+            return;
+        }
+        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel_clone = Arc::clone(&cancel);
+        let manager = Arc::clone(&self.engine_manager);
+        let (tx, rx) = mpsc::channel();
+
+        std::thread::spawn(move || {
+            let res = manager
+                .ensure_installed(engine_id, &cancel_clone, &|p| {
+                    let _ = tx.send(DownloadEvent::Progress(p));
+                    ctx.request_repaint();
+                })
+                .map_err(|e| e.to_string());
+            let _ = tx.send(DownloadEvent::Finished(res));
+            ctx.request_repaint();
+        });
+
+        self.downloads.insert(
+            engine_id,
+            ActiveDownload {
+                fraction: 0.0,
+                cancel,
+                rx,
+            },
+        );
+    }
+
+    fn custom_key_for(&self, src: Format) -> Option<String> {
+        if self.config.custom_targets.contains_key(src.extension()) {
+            return Some(src.extension().to_string());
+        }
+        self.config
+            .custom_targets
+            .keys()
+            .find(|k| Format::from_extension(k) == Some(src))
+            .cloned()
+    }
+
+    fn current_targets_for(&self, src: Format) -> Vec<Format> {
+        let allowed = valid_targets(src);
+        let max_allowed = max_format_targets_allowed(self.config.show_settings_in_menu);
+        if let Some(entries) = self
+            .custom_key_for(src)
+            .and_then(|key| self.config.custom_targets.get(&key))
+        {
+            let mut out = Vec::new();
+            for raw in entries {
+                if let Some(fmt) = Format::from_extension(raw) {
+                    if allowed.contains(&fmt) && !out.contains(&fmt) {
+                        out.push(fmt);
+                    }
+                }
+            }
+            out
+        } else {
+            let mut defaults = default_menu_targets(src);
+            defaults.truncate(max_allowed);
+            defaults
+        }
+    }
+
+    fn set_targets_for(&mut self, src: Format, targets: Vec<Format>) {
+        if let Some(existing_key) = self.custom_key_for(src) {
+            self.config.custom_targets.remove(&existing_key);
+        }
+        let serialized: Vec<String> = targets
+            .into_iter()
+            .map(|f| f.extension().to_string())
+            .collect();
+        self.config
+            .custom_targets
+            .insert(src.extension().to_string(), serialized);
+    }
+
+    fn validate_all_custom_targets(&self) -> Result<(), String> {
+        for (ext, raw_list) in &self.config.custom_targets {
+            let Some(src) = Format::from_extension(ext) else {
+                continue;
+            };
+            let allowed = valid_targets(src);
+            let mut resolved = Vec::new();
+            for raw in raw_list {
+                if let Some(dst) = Format::from_extension(raw) {
+                    if allowed.contains(&dst) && !resolved.contains(&dst) {
+                        resolved.push(dst);
+                    }
+                }
+            }
+            if let Err(max_allowed) =
+                validate_menu_selection(&resolved, self.config.show_settings_in_menu)
+            {
+                return Err(format!(
+                    "{}: {} / {} (max {})",
+                    src.display_label(),
+                    resolved.len(),
+                    max_allowed,
+                    max_allowed
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    fn save_and_apply(&mut self) {
+        if let Err(err) = self.validate_all_custom_targets() {
+            self.status_message = Some((err, true));
+            return;
+        }
+
+        let new_catalog = LocaleCatalog::resolve(self.config.language, self.os_locale.as_deref());
+        if let Err(err) = self.config.save_to(&self.config_path) {
+            self.status_message = Some((format!("Save failed: {err}"), true));
+            return;
+        }
+
+        let exe_path = match std::env::current_exe() {
+            Ok(p) => p,
+            Err(err) => {
+                self.status_message = Some((format!("Saved config, but exe lookup failed: {err}"), true));
+                return;
+            }
+        };
+
+        let mgr = RegistryMenuManager::production(RegistryMenuManager::default_tracking_file());
+        if let Err(err) = mgr.register(&exe_path, &self.config, &new_catalog) {
+            self.status_message = Some((format!("Saved config, registry update failed: {err}"), true));
+            return;
+        }
+
+        self.catalog = new_catalog;
+        self.status_message = Some((self.catalog.t("settings.status.saved"), false));
+    }
+
+    fn register_menu_now(&mut self) {
+        let exe_path = match std::env::current_exe() {
+            Ok(p) => p,
+            Err(err) => {
+                self.status_message = Some((format!("Failed to locate executable: {err}"), true));
+                return;
+            }
+        };
+        let mgr = RegistryMenuManager::production(RegistryMenuManager::default_tracking_file());
+        match mgr.register(&exe_path, &self.config, &self.catalog) {
+            Ok(count) => {
+                self.status_message = Some((
+                    format!("{} ({count})", self.catalog.t("settings.status.registered")),
+                    false,
+                ));
+            }
+            Err(err) => {
+                self.status_message = Some((format!("Register failed: {err}"), true));
+            }
+        }
+    }
+
+    fn unregister_menu_now(&mut self) {
+        let mgr = RegistryMenuManager::production(RegistryMenuManager::default_tracking_file());
+        match mgr.unregister() {
+            Ok(_) => {
+                self.status_message =
+                    Some((self.catalog.t("settings.status.unregistered"), false));
+            }
+            Err(err) => {
+                self.status_message = Some((format!("Unregister failed: {err}"), true));
+            }
+        }
+    }
+
+    fn render_general_tab(&mut self, ui: &mut egui::Ui) {
+        ui.heading(self.catalog.t("settings.general.language"));
+        ui.radio_value(
+            &mut self.config.language,
+            LanguageMode::English,
+            self.catalog.t("settings.general.lang.english"),
+        );
+        ui.radio_value(
+            &mut self.config.language,
+            LanguageMode::SystemDefault,
+            self.catalog.t("settings.general.lang.system"),
+        );
+
+        ui.add_space(10.0);
+        ui.heading(self.catalog.t("settings.general.visibility"));
+        ui.radio_value(
+            &mut self.config.visibility,
+            VisibilityMode::Silent,
+            self.catalog.t("settings.general.vis.silent"),
+        );
+        ui.radio_value(
+            &mut self.config.visibility,
+            VisibilityMode::TaskbarProgress,
+            self.catalog.t("settings.general.vis.taskbar"),
+        );
+        ui.radio_value(
+            &mut self.config.visibility,
+            VisibilityMode::SystemTray,
+            self.catalog.t("settings.general.vis.tray"),
+        );
+
+        ui.add_space(10.0);
+        ui.checkbox(
+            &mut self.config.notify_on_short_success,
+            self.catalog.t("settings.general.notify_short"),
+        );
+
+        ui.add_space(6.0);
+        ui.checkbox(
+            &mut self.config.recycle_original,
+            self.catalog.t("settings.general.recycle_original"),
+        );
+        ui.indent("recycle_note_indent", |ui| {
+            ui.label(
+                egui::RichText::new(self.catalog.t("settings.general.recycle_note"))
+                    .small()
+                    .weak(),
+            );
+        });
+
+        ui.add_space(12.0);
+        ui.separator();
+        ui.add_space(6.0);
+        ui.heading(self.catalog.t("settings.general.shell_integration"));
+        ui.horizontal(|ui| {
+            if ui
+                .button(self.catalog.t("settings.general.register"))
+                .clicked()
+            {
+                self.register_menu_now();
+            }
+            if ui
+                .button(self.catalog.t("settings.general.unregister"))
+                .clicked()
+            {
+                self.unregister_menu_now();
+            }
+        });
+    }
+
+    fn render_context_menu_tab(&mut self, ui: &mut egui::Ui) {
+        ui.heading(self.catalog.t("settings.menu.categories"));
+        ui.horizontal_wrapped(|ui| {
+            for (cat, key) in [
+                (Category::Image, "settings.cat.image"),
+                (Category::DocumentData, "settings.cat.document"),
+                (Category::AudioVideo, "settings.cat.audio_video"),
+                (Category::Archive, "settings.cat.archive"),
+            ] {
+                let mut enabled = self.config.enabled_categories.contains(&cat);
+                if ui.checkbox(&mut enabled, self.catalog.t(key)).changed() {
+                    if enabled {
+                        if !self.config.enabled_categories.contains(&cat) {
+                            self.config.enabled_categories.push(cat);
+                        }
+                    } else {
+                        self.config.enabled_categories.retain(|&c| c != cat);
+                    }
+                }
+            }
+        });
+
+        ui.add_space(8.0);
+        ui.checkbox(
+            &mut self.config.show_settings_in_menu,
+            self.catalog.t("settings.menu.show_settings"),
+        );
+
+        ui.add_space(10.0);
+        ui.separator();
+        ui.add_space(6.0);
+        ui.heading(self.catalog.t("settings.menu.targets_heading"));
+        ui.label(
+            egui::RichText::new(self.catalog.t("settings.menu.cap_hint"))
+                .small()
+                .weak(),
+        );
+        ui.add_space(6.0);
+
+        let src = self.selected_source_format;
+        let max_allowed = max_format_targets_allowed(self.config.show_settings_in_menu);
+        let mut current = self.current_targets_for(src);
+
+        ui.horizontal(|ui| {
+            ui.label(self.catalog.t("settings.menu.source_format"));
+            egui::ComboBox::from_id_salt("source_format_combo")
+                .selected_text(src.display_label())
+                .show_ui(ui, |ui| {
+                    for &fmt in Format::all() {
+                        ui.selectable_value(
+                            &mut self.selected_source_format,
+                            fmt,
+                            format!("{} (.{})", fmt.display_label(), fmt.extension()),
+                        );
+                    }
+                });
+
+            let count_text = format!("{} / {max_allowed}", current.len());
+            if current.len() > max_allowed {
+                ui.colored_label(ui.visuals().error_fg_color, count_text);
+            } else {
+                ui.label(egui::RichText::new(count_text).strong());
+            }
+
+            if let Some(custom_key) = self.custom_key_for(src) {
+                if ui
+                    .button(self.catalog.t("settings.menu.reset_format"))
+                    .clicked()
+                {
+                    self.config.custom_targets.remove(&custom_key);
+                    current = self.current_targets_for(src);
+                }
+            }
+        });
+
+        if current.len() >= max_allowed {
+            ui.label(
+                egui::RichText::new(self.catalog.t("settings.menu.cap_reached"))
+                    .small()
+                    .weak(),
+            );
+        }
+
+        ui.add_space(6.0);
+        let allowed = valid_targets(src);
+        let active_set: BTreeSet<String> = current
+            .iter()
+            .map(|f| f.extension().to_string())
+            .collect();
+
+        let mut modified = false;
+        egui::Grid::new("target_formats_grid")
+            .num_columns(4)
+            .spacing([18.0, 6.0])
+            .show(ui, |ui| {
+                for (idx, &dst) in allowed.iter().enumerate() {
+                    let mut checked = active_set.contains(dst.extension());
+                    let can_toggle = checked || current.len() < max_allowed;
+                    if ui
+                        .add_enabled(
+                            can_toggle,
+                            egui::Checkbox::new(&mut checked, dst.display_label()),
+                        )
+                        .changed()
+                    {
+                        if checked {
+                            let mut candidate = current.clone();
+                            if !candidate.contains(&dst) {
+                                candidate.push(dst);
+                            }
+                            if validate_menu_selection(&candidate, self.config.show_settings_in_menu)
+                                .is_ok()
+                            {
+                                current = candidate;
+                                modified = true;
+                            }
+                        } else {
+                            current.retain(|&f| f != dst);
+                            modified = true;
+                        }
+                    }
+                    if (idx + 1) % 4 == 0 {
+                        ui.end_row();
+                    }
+                }
+            });
+
+        if modified {
+            self.set_targets_for(src, current);
+        }
+    }
+
+    fn render_quality_tab(&mut self, ui: &mut egui::Ui) {
+        ui.heading(self.catalog.t("settings.quality.image"));
+        ui.add(
+            egui::Slider::new(&mut self.config.quality.image_quality, 1..=100)
+                .suffix("%"),
+        );
+
+        ui.add_space(12.0);
+        ui.heading(self.catalog.t("settings.quality.video"));
+        ui.horizontal(|ui| {
+            ui.radio_value(
+                &mut self.config.quality.video_preset,
+                VideoPreset::Fast,
+                self.catalog.t("settings.quality.video.fast"),
+            );
+            ui.radio_value(
+                &mut self.config.quality.video_preset,
+                VideoPreset::Balanced,
+                self.catalog.t("settings.quality.video.balanced"),
+            );
+            ui.radio_value(
+                &mut self.config.quality.video_preset,
+                VideoPreset::High,
+                self.catalog.t("settings.quality.video.high"),
+            );
+        });
+
+        ui.add_space(12.0);
+        ui.heading(self.catalog.t("settings.quality.audio"));
+        ui.horizontal(|ui| {
+            for kbps in [128u16, 192u16, 320u16] {
+                ui.radio_value(
+                    &mut self.config.quality.audio_bitrate_kbps,
+                    kbps,
+                    format!("{kbps} kbps"),
+                );
+            }
+        });
+    }
+
+    fn render_engines_tab(&mut self, ui: &mut egui::Ui) {
+        ui.heading(self.catalog.t("settings.engines.office_heading"));
+        ui.checkbox(
+            &mut self.config.use_ms_office,
+            self.catalog.t("settings.engines.use_office"),
+        );
+
+        ui.horizontal(|ui| {
+            for (name_key, detected) in [
+                ("settings.engines.office_word", self.installed_office.word),
+                ("settings.engines.office_excel", self.installed_office.excel),
+                ("settings.engines.office_ppt", self.installed_office.powerpoint),
+            ] {
+                let status_key = if detected {
+                    "settings.engines.available"
+                } else {
+                    "settings.engines.not_detected"
+                };
+                ui.label(format!(
+                    "{}: {}",
+                    self.catalog.t(name_key),
+                    self.catalog.t(status_key)
+                ));
+            }
+        });
+
+        ui.add_space(12.0);
+        ui.separator();
+        ui.add_space(6.0);
+        ui.heading(self.catalog.t("settings.engines.tier3_heading"));
+        ui.add_space(6.0);
+
+        let mut download_req: Option<EngineId> = None;
+        let mut remove_req: Option<EngineId> = None;
+        let ctx = ui.ctx().clone();
+
+        for status in &self.engine_statuses {
+            egui::Frame::group(ui.style()).show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.vertical(|ui| {
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "{} (v{})",
+                                status.spec.display_name, status.spec.version
+                            ))
+                            .strong(),
+                        );
+                        let state_text = if status.installed {
+                            format!(
+                                "{} — {} | {}",
+                                self.catalog.t("settings.engines.installed"),
+                                format_bytes(status.disk_bytes),
+                                status.spec.license
+                            )
+                        } else {
+                            format!(
+                                "{} (~{} MB) | {}",
+                                self.catalog.t("settings.engines.not_installed"),
+                                status.spec.approx_size_mb,
+                                status.spec.license
+                            )
+                        };
+                        ui.label(egui::RichText::new(state_text).small().weak());
+                    });
+
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if let Some(dl) = self.downloads.get(&status.spec.id) {
+                            if ui
+                                .button(self.catalog.t("settings.engines.cancel"))
+                                .clicked()
+                            {
+                                dl.cancel.store(true, Ordering::Relaxed);
+                            }
+                            ui.add(
+                                egui::ProgressBar::new(dl.fraction)
+                                    .desired_width(140.0)
+                                    .show_percentage(),
+                            );
+                        } else if status.installed {
+                            if ui
+                                .button(self.catalog.t("settings.engines.remove"))
+                                .clicked()
+                            {
+                                remove_req = Some(status.spec.id);
+                            }
+                        } else if ui
+                            .button(self.catalog.t("settings.engines.download"))
+                            .clicked()
+                        {
+                            download_req = Some(status.spec.id);
+                        }
+                    });
+                });
+            });
+            ui.add_space(4.0);
+        }
+
+        if let Some(engine_id) = download_req {
+            self.start_download(engine_id, ctx);
+        }
+        if let Some(engine_id) = remove_req {
+            match self.engine_manager.remove_engine(engine_id) {
+                Ok(()) => {
+                    self.engine_statuses = self.engine_manager.status_all();
+                    self.status_message = None;
+                }
+                Err(err) => {
+                    self.status_message = Some((format!("Remove failed: {err}"), true));
+                }
+            }
+        }
+    }
+}
+
+impl eframe::App for SettingsApp {
+    fn clear_color(&self, visuals: &egui::Visuals) -> [f32; 4] {
+        visuals.window_fill().to_normalized_gamma_f32()
+    }
+
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        self.poll_downloads(ui.ctx());
+
+        egui::Panel::top("settings_tabs").show(ui, |ui| {
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                ui.selectable_value(
+                    &mut self.active_tab,
+                    SettingsTab::General,
+                    self.catalog.t("settings.tab.general"),
+                );
+                ui.selectable_value(
+                    &mut self.active_tab,
+                    SettingsTab::ContextMenu,
+                    self.catalog.t("settings.tab.menu"),
+                );
+                ui.selectable_value(
+                    &mut self.active_tab,
+                    SettingsTab::Quality,
+                    self.catalog.t("settings.tab.quality"),
+                );
+                ui.selectable_value(
+                    &mut self.active_tab,
+                    SettingsTab::Engines,
+                    self.catalog.t("settings.tab.engines"),
+                );
+            });
+            ui.add_space(4.0);
+        });
+
+        egui::Panel::bottom("settings_actions").show(ui, |ui| {
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                if let Some((msg, is_error)) = &self.status_message {
+                    if *is_error {
+                        ui.colored_label(ui.visuals().error_fg_color, msg);
+                    } else {
+                        ui.label(msg);
+                    }
+                }
+
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.button(self.catalog.t("settings.close")).clicked() {
+                        ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
+                    }
+                    if ui.button(self.catalog.t("settings.save_apply")).clicked() {
+                        self.save_and_apply();
+                    }
+                });
+            });
+            ui.add_space(4.0);
+        });
+
+        egui::CentralPanel::default().show(ui, |ui| {
+            egui::ScrollArea::vertical().show(ui, |ui| match self.active_tab {
+                SettingsTab::General => self.render_general_tab(ui),
+                SettingsTab::ContextMenu => self.render_context_menu_tab(ui),
+                SettingsTab::Quality => self.render_quality_tab(ui),
+                SettingsTab::Engines => self.render_engines_tab(ui),
+            });
+        });
+    }
+}
+
+fn engine_id_label(id: EngineId) -> &'static str {
+    match id {
+        EngineId::Builtin => "Built-in",
+        EngineId::MsOffice => "Microsoft Office",
+        EngineId::Ffmpeg => "FFmpeg",
+        EngineId::LibreOffice => "LibreOffice",
+        EngineId::PdfRenderer => "Poppler PDF",
+        EngineId::ImageMagick => "ImageMagick",
+    }
+}
+
+fn format_bytes(bytes: u64) -> String {
+    const MB: f64 = 1024.0 * 1024.0;
+    const KB: f64 = 1024.0;
+    if bytes >= 1024 * 1024 {
+        format!("{:.1} MB", bytes as f64 / MB)
+    } else {
+        format!("{:.0} KB", bytes as f64 / KB)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn settings_menu_selection_enforces_16_item_cap() {
+        assert_eq!(max_format_targets_allowed(true), 14);
+        assert_eq!(max_format_targets_allowed(false), 15);
+
+        let all_outputs: Vec<Format> = Format::all()
+            .iter()
+            .copied()
+            .filter(|f| !f.is_input_only())
+            .collect();
+        assert!(all_outputs.len() >= 16);
+
+        let exact_14 = &all_outputs[..14];
+        let exact_15 = &all_outputs[..15];
+        let over_16 = &all_outputs[..16];
+
+        assert_eq!(validate_menu_selection(exact_14, true), Ok(()));
+        assert_eq!(validate_menu_selection(exact_15, true), Err(14));
+
+        assert_eq!(validate_menu_selection(exact_15, false), Ok(()));
+        assert_eq!(validate_menu_selection(over_16, false), Err(15));
+
+        let mut cfg = AppConfig::default();
+        cfg.custom_targets.insert(
+            "jpg".to_string(),
+            all_outputs.iter().map(|f| f.extension().to_string()).collect(),
+        );
+        cfg.show_settings_in_menu = true;
+        assert!(
+            cfg.effective_menu_targets(Format::Jpg).len() <= max_format_targets_allowed(true)
+        );
+        cfg.show_settings_in_menu = false;
+        assert!(
+            cfg.effective_menu_targets(Format::Jpg).len() <= max_format_targets_allowed(false)
+        );
+    }
+
+    #[test]
+    fn embedded_window_icon_decodes_to_rgba() {
+        let icon = load_window_icon().expect("embedded quickconvert.ico should decode 32x32 DIB");
+        assert_eq!(icon.width, 32);
+        assert_eq!(icon.height, 32);
+        assert_eq!(icon.rgba.len(), 32 * 32 * 4);
+    }
+}
