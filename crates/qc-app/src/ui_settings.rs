@@ -690,31 +690,51 @@ impl SettingsApp {
         for status in &self.engine_statuses {
             egui::Frame::group(ui.style()).show(ui, |ui| {
                 ui.horizontal(|ui| {
-                    ui.vertical(|ui| {
-                        ui.label(
-                            egui::RichText::new(format!(
-                                "{} (v{})",
-                                status.spec.display_name, status.spec.version
-                            ))
-                            .strong(),
-                        );
-                        let state_text = if status.installed {
-                            format!(
-                                "{} — {} | {}",
-                                self.catalog.t("settings.engines.installed"),
-                                format_bytes(status.disk_bytes),
-                                status.spec.license
-                            )
-                        } else {
-                            format!(
-                                "{} (~{} MB) | {}",
-                                self.catalog.t("settings.engines.not_installed"),
-                                status.spec.approx_size_mb,
-                                status.spec.license
-                            )
-                        };
-                        ui.label(egui::RichText::new(state_text).small().weak());
-                    });
+                    let controls_w = if self.downloads.contains_key(&status.spec.id) {
+                        220.0
+                    } else {
+                        104.0
+                    };
+                    let text_w = (ui.available_width() - controls_w).max(180.0);
+
+                    ui.allocate_ui_with_layout(
+                        egui::vec2(text_w, 0.0),
+                        egui::Layout::top_down(egui::Align::Min),
+                        |ui| {
+                            ui.set_max_width(text_w);
+                            ui.label(
+                                egui::RichText::new(format!(
+                                    "{} (v{})",
+                                    status.spec.display_name, status.spec.version
+                                ))
+                                .strong(),
+                            );
+                            if let Some(desc_key) = engine_description_key(status.spec.id) {
+                                ui.add(
+                                    egui::Label::new(
+                                        egui::RichText::new(self.catalog.t(desc_key)).small(),
+                                    )
+                                    .wrap(),
+                                );
+                            }
+                            let state_text = if status.installed {
+                                format!(
+                                    "{} — {} | {}",
+                                    self.catalog.t("settings.engines.installed"),
+                                    format_bytes(status.disk_bytes),
+                                    status.spec.license
+                                )
+                            } else {
+                                format!(
+                                    "{} (~{} MB) | {}",
+                                    self.catalog.t("settings.engines.not_installed"),
+                                    status.spec.approx_size_mb,
+                                    status.spec.license
+                                )
+                            };
+                            ui.label(egui::RichText::new(state_text).small().weak());
+                        },
+                    );
 
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if let Some(dl) = self.downloads.get(&status.spec.id) {
@@ -873,6 +893,16 @@ fn engine_id_label(id: EngineId) -> &'static str {
         EngineId::LibreOffice => "LibreOffice",
         EngineId::PdfRenderer => "Poppler PDF",
         EngineId::ImageMagick => "ImageMagick",
+    }
+}
+
+fn engine_description_key(id: EngineId) -> Option<&'static str> {
+    match id {
+        EngineId::Ffmpeg => Some("settings.engines.desc.ffmpeg"),
+        EngineId::LibreOffice => Some("settings.engines.desc.libreoffice"),
+        EngineId::PdfRenderer => Some("settings.engines.desc.pdf_renderer"),
+        EngineId::ImageMagick => Some("settings.engines.desc.imagemagick"),
+        EngineId::Builtin | EngineId::MsOffice => None,
     }
 }
 
@@ -1134,5 +1164,24 @@ mod tests {
             close_rect.bottom() > 490.0,
             "Close button drifted away from bottom edge: {close_rect:?}"
         );
+    }
+
+    #[test]
+    fn tier3_engines_have_localized_descriptions_in_en_and_tr() {
+        let en = LocaleCatalog::resolve(LanguageMode::English, None);
+        let tr = LocaleCatalog::resolve(LanguageMode::SystemDefault, Some("tr-TR"));
+        for id in [
+            EngineId::Ffmpeg,
+            EngineId::LibreOffice,
+            EngineId::PdfRenderer,
+            EngineId::ImageMagick,
+        ] {
+            let key = engine_description_key(id).expect("Tier 3 engine must have description key");
+            let en_text = en.t(key);
+            let tr_text = tr.t(key);
+            assert_ne!(en_text, key, "missing EN translation for {key}");
+            assert_ne!(tr_text, key, "missing TR translation for {key}");
+            assert_ne!(en_text, tr_text, "TR translation should differ from EN for {key}");
+        }
     }
 }
