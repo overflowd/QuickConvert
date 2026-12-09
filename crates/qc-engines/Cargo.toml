@@ -6,3 +6,17 @@ license.workspace = true
 
 [dependencies]
 qc-core = { path = "../qc-core" }
+csv = "1"
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
+image = { version = "0.25", default-features = false, features = ["rayon", "avif", "bmp", "gif", "ico", "jpeg", "png", "tiff", "webp"] }
+lopdf = { version = "0.48", default-features = false, features = ["chrono-clock", "rayon"] }
+pulldown-cmark = { version = "0.13", default-features = false, features = ["html"] }
+quick-xml = "0.42"
+resvg = "0.51"
+serde_json = { version = "1", features = ["preserve_order"] }
+serde_yaml_ng = "0.10"
+sevenz-rust = "0.6"
+tar = { version = "0.4", default-features = false }
+tempfile = "3"
+tiff = { version = "0.11", default-features = false, features = ["deflate", "fax", "jpeg", "lzw", "webp"] }
+zip = { version = "9", default-features = false, features = ["deflate-flate2", "time"] }
