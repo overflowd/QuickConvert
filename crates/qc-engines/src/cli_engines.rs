@@ -676,9 +676,9 @@ fn run_cli_process(
         if cancel.load(Ordering::Relaxed) {
             let _ = child.kill();
             let _ = child.wait();
-            if let Some(handle) = stderr_handle {
-                let _ = handle.join();
-            }
+            // Detach stderr reader: descendant processes (e.g. soffice.bin) may still hold the pipe.
+            drop(rx);
+            drop(stderr_handle);
             return Err(ConversionError::Cancelled);
         }
 
@@ -1077,5 +1077,49 @@ mod tests {
         assert!(!is_ffmpeg_progress_kv(
             "Invalid data found when processing input"
         ));
+    }
+
+    #[test]
+    fn run_cli_process_returns_cancelled_promptly_even_if_descendant_holds_stderr() {
+        use std::sync::Mutex;
+        use std::time::Instant;
+
+        let args = vec![
+            OsString::from("-NoProfile"),
+            OsString::from("-NonInteractive"),
+            OsString::from("-Command"),
+            OsString::from(
+                "Start-Process -NoNewWindow -FilePath powershell.exe -ArgumentList '-NoProfile','-NonInteractive','-Command','Start-Sleep -Seconds 2'; [Console]::Error.WriteLine('progress=continue'); Start-Sleep -Seconds 30",
+            ),
+        ];
+
+        let cancel = AtomicBool::new(false);
+        let cancelled_at: Mutex<Option<Instant>> = Mutex::new(None);
+        let res = run_cli_process(
+            EngineId::Ffmpeg,
+            Path::new("powershell.exe"),
+            &args,
+            &cancel,
+            &|ev| {
+                if matches!(ev, RouterEvent::ConversionProgress(_)) {
+                    let mut guard = cancelled_at.lock().unwrap();
+                    if guard.is_none() {
+                        *guard = Some(Instant::now());
+                        cancel.store(true, Ordering::Relaxed);
+                    }
+                }
+            },
+        );
+
+        assert!(matches!(res, Err(ConversionError::Cancelled)));
+        let triggered = cancelled_at
+            .lock()
+            .unwrap()
+            .expect("expected progress event to trigger cancellation");
+        assert!(
+            triggered.elapsed() < Duration::from_millis(1200),
+            "cancellation blocked for {:?}, expected prompt return without waiting on descendant stderr",
+            triggered.elapsed()
+        );
     }
 }
