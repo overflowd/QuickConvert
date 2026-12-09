@@ -764,37 +764,42 @@ impl SettingsApp {
         }
     }
     fn render_bottom_actions(&mut self, ui: &mut egui::Ui) -> (egui::Rect, egui::Rect) {
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            let close_resp = ui.button(self.catalog.t("settings.close"));
-            if close_resp.clicked() {
-                ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
-            }
-            let save_resp = ui.button(self.catalog.t("settings.save_apply"));
-            if save_resp.clicked() {
-                self.save_and_apply();
-            }
-
-            if let Some((msg, is_error)) = &self.status_message {
-                let remaining_w = ui.available_width().max(0.0);
-                if remaining_w > 0.0 {
-                    let row_h = ui.spacing().interact_size.y;
-                    ui.allocate_ui_with_layout(
-                        egui::vec2(remaining_w, row_h),
-                        egui::Layout::left_to_right(egui::Align::Center),
-                        |ui| {
-                            ui.set_max_width(remaining_w);
-                            let mut text = egui::RichText::new(msg);
-                            if *is_error {
-                                text = text.color(ui.visuals().error_fg_color);
-                            }
-                            ui.add(egui::Label::new(text).truncate());
-                        },
-                    );
+        let row_h = ui.spacing().interact_size.y;
+        let row_w = ui.available_width().max(0.0);
+        ui.allocate_ui_with_layout(
+            egui::vec2(row_w, row_h),
+            egui::Layout::right_to_left(egui::Align::Center),
+            |ui| {
+                let close_resp = ui.button(self.catalog.t("settings.close"));
+                if close_resp.clicked() {
+                    ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
                 }
-            }
+                let save_resp = ui.button(self.catalog.t("settings.save_apply"));
+                if save_resp.clicked() {
+                    self.save_and_apply();
+                }
 
-            (close_resp.rect, save_resp.rect)
-        })
+                if let Some((msg, is_error)) = &self.status_message {
+                    let remaining_w = ui.available_width().max(0.0);
+                    if remaining_w > 0.0 {
+                        ui.allocate_ui_with_layout(
+                            egui::vec2(remaining_w, row_h),
+                            egui::Layout::left_to_right(egui::Align::Center),
+                            |ui| {
+                                ui.set_max_width(remaining_w);
+                                let mut text = egui::RichText::new(msg);
+                                if *is_error {
+                                    text = text.color(ui.visuals().error_fg_color);
+                                }
+                                ui.add(egui::Label::new(text).truncate());
+                            },
+                        );
+                    }
+                }
+
+                (close_resp.rect, save_resp.rect)
+            },
+        )
         .inner
     }
 }
@@ -1056,6 +1061,78 @@ mod tests {
         assert!(
             save_rect.left() >= 0.0,
             "Save & Apply clipped past left edge: {save_rect:?}"
+        );
+    }
+
+    #[test]
+    fn bottom_panel_does_not_collapse_central_panel_across_frames() {
+        let dir = tempfile::tempdir().unwrap();
+        let manager = Arc::new(EngineManager::new(
+            dir.path().join("engines"),
+            "http://127.0.0.1:9/unused.json".into(),
+        ));
+        let mut app = SettingsApp {
+            config_path: dir.path().join("config.json"),
+            config: AppConfig::default(),
+            catalog: LocaleCatalog::resolve(LanguageMode::English, None),
+            os_locale: None,
+            active_tab: SettingsTab::Quality,
+            selected_source_format: Format::Jpg,
+            engine_manager: manager,
+            engine_statuses: Vec::new(),
+            installed_office: InstalledOffice::default(),
+            downloads: HashMap::new(),
+            status_message: None,
+        };
+
+        let ctx = egui::Context::default();
+        let mut bottom_rect = egui::Rect::NOTHING;
+        let mut central_rect = egui::Rect::NOTHING;
+        let mut close_rect = egui::Rect::NOTHING;
+
+        for _ in 0..100 {
+            let raw_input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(680.0, 540.0),
+                )),
+                ..Default::default()
+            };
+            let mut full_output = ctx.run_ui(raw_input, |ui| {
+                egui::Panel::top("settings_tabs").show(ui, |ui| {
+                    ui.add_space(4.0);
+                    ui.horizontal(|ui| {
+                        ui.selectable_value(&mut app.active_tab, SettingsTab::General, "General");
+                        ui.selectable_value(&mut app.active_tab, SettingsTab::Quality, "Quality");
+                    });
+                    ui.add_space(4.0);
+                });
+                let bottom_resp = egui::Panel::bottom("settings_actions").show(ui, |ui| {
+                    ui.add_space(4.0);
+                    let (c_rect, _) = app.render_bottom_actions(ui);
+                    close_rect = c_rect;
+                    ui.add_space(4.0);
+                });
+                bottom_rect = bottom_resp.response.rect;
+                let central_resp = egui::CentralPanel::default().show(ui, |ui| {
+                    app.render_quality_tab(ui);
+                });
+                central_rect = central_resp.response.rect;
+            });
+            full_output.textures_delta.clear();
+        }
+
+        assert!(
+            bottom_rect.height() < 80.0,
+            "bottom action panel expanded and swallowed window: {bottom_rect:?}"
+        );
+        assert!(
+            central_rect.height() > 380.0,
+            "central panel collapsed: {central_rect:?}"
+        );
+        assert!(
+            close_rect.bottom() > 490.0,
+            "Close button drifted away from bottom edge: {close_rect:?}"
         );
     }
 }

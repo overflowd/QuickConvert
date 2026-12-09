@@ -277,33 +277,40 @@ impl eframe::App for ProgressApp {
                     ui.add_space(6.0);
                 }
 
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if self.done {
-                        if self.failed > 0 && ui.button(self.catalog.t("progress.close")).clicked()
-                        {
-                            ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
-                        }
-                    } else {
-                        let label = if self.cancel_requested {
-                            self.catalog.t("progress.cancelling")
+                let row_h = ui.spacing().interact_size.y;
+                let row_w = ui.available_width().max(0.0);
+                ui.allocate_ui_with_layout(
+                    egui::vec2(row_w, row_h),
+                    egui::Layout::right_to_left(egui::Align::Center),
+                    |ui| {
+                        if self.done {
+                            if self.failed > 0
+                                && ui.button(self.catalog.t("progress.close")).clicked()
+                            {
+                                ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
+                            }
                         } else {
-                            self.catalog.t("progress.cancel")
-                        };
-                        if ui
-                            .add_enabled(!self.cancel_requested, egui::Button::new(label))
-                            .clicked()
-                        {
-                            self.cancel.store(true, Ordering::Relaxed);
-                            self.cancel_requested = true;
+                            let label = if self.cancel_requested {
+                                self.catalog.t("progress.cancelling")
+                            } else {
+                                self.catalog.t("progress.cancel")
+                            };
+                            if ui
+                                .add_enabled(!self.cancel_requested, egui::Button::new(label))
+                                .clicked()
+                            {
+                                self.cancel.store(true, Ordering::Relaxed);
+                                self.cancel_requested = true;
+                            }
                         }
-                    }
 
-                    if let Some(output_path) = &self.last_output {
-                        if ui.button(self.catalog.t("progress.open_folder")).clicked() {
-                            let _ = open_in_explorer(output_path);
+                        if let Some(output_path) = &self.last_output {
+                            if ui.button(self.catalog.t("progress.open_folder")).clicked() {
+                                let _ = open_in_explorer(output_path);
+                            }
                         }
-                    }
-                });
+                    },
+                );
             });
         });
     }
