@@ -1,0 +1,735 @@
+//! Tier 3 downloadable engine manifest, SHA-256 verification, and local cache management.
+
+use qc_core::converter::EngineId;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::fs::{File, OpenOptions};
+use std::io::{self, BufReader, BufWriter, Read, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::RwLock;
+use std::time::Duration;
+use zip::ZipArchive;
+
+/// Default remote manifest URL hosted in the QuickConvert GitHub repository.
+pub const DEFAULT_MANIFEST_URL: &str =
+    "https://raw.githubusercontent.com/quickconvert/quickconvert/main/engines.json";
+
+const EMBEDDED_MANIFEST_JSON: &str = include_str!("../../../engines.json");
+const MANIFEST_TIMEOUT: Duration = Duration::from_secs(5);
+const DOWNLOAD_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+const DOWNLOAD_CHUNK_SIZE: usize = 64 * 1024;
+const MAX_MANIFEST_BYTES: u64 = 1024 * 1024;
+const MAX_EXTRACTED_BYTES: u64 = 4 * 1024 * 1024 * 1024;
+
+static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// Versioned catalog of downloadable Tier 3 conversion engines.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EngineManifest {
+    pub version: u32,
+    pub engines: Vec<EngineSpec>,
+}
+
+/// Download metadata and integrity pin for a single Tier 3 engine.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EngineSpec {
+    pub id: EngineId,
+    pub display_name: String,
+    pub version: String,
+    pub url: String,
+    pub sha256: String,
+    pub approx_size_mb: u32,
+    pub executable_rel_path: String,
+    pub license: String,
+}
+
+/// Local installation status and disk usage for a catalog engine.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EngineStatus {
+    pub spec: EngineSpec,
+    pub installed: bool,
+    pub executable_path: Option<PathBuf>,
+    pub disk_bytes: u64,
+}
+
+/// Typed errors surfaced while validating, downloading, verifying, or extracting engines.
+#[derive(Debug, thiserror::Error)]
+pub enum EngineDownloadError {
+    #[error("unknown engine: {0:?}")]
+    UnknownEngine(EngineId),
+    #[error("invalid manifest: {0}")]
+    InvalidManifest(String),
+    #[error("network error: {0}")]
+    Network(String),
+    #[error("checksum mismatch: expected {expected}, got {actual}")]
+    ChecksumMismatch { expected: String, actual: String },
+    #[error("download cancelled")]
+    Cancelled,
+    #[error("invalid archive: {0}")]
+    InvalidArchive(String),
+    #[error("missing executable in archive: {0}")]
+    MissingExecutable(String),
+    #[error("I/O error: {0}")]
+    Io(#[from] io::Error),
+}
+
+/// Manages remote/embedded `engines.json` loading, SHA-256 verified downloads, and local cache.
+#[derive(Debug)]
+pub struct EngineManager {
+    cache_root: PathBuf,
+    manifest_url: String,
+    fallback_json: String,
+    cached_manifest: RwLock<Option<EngineManifest>>,
+}
+
+impl EngineManager {
+    /// Creates a manager using `cache_root`, `manifest_url`, and the compiled-in `engines.json` fallback.
+    pub fn new(cache_root: PathBuf, manifest_url: String) -> Self {
+        Self::with_embedded_manifest(cache_root, manifest_url, EMBEDDED_MANIFEST_JSON.to_string())
+    }
+
+    /// Creates a manager with an explicit fallback manifest JSON payload (useful in offline/custom tests).
+    pub fn with_embedded_manifest(
+        cache_root: PathBuf,
+        manifest_url: String,
+        fallback_json: String,
+    ) -> Self {
+        Self {
+            cache_root,
+            manifest_url,
+            fallback_json,
+            cached_manifest: RwLock::new(None),
+        }
+    }
+
+    /// Returns the default per-user engine cache root `%LocalAppData%\QuickConvert\engines`.
+    pub fn default_cache_root() -> PathBuf {
+        let base = std::env::var_os("LOCALAPPDATA")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .or_else(|| {
+                std::env::var_os("USERPROFILE")
+                    .filter(|v| !v.is_empty())
+                    .map(|p| PathBuf::from(p).join("AppData").join("Local"))
+            })
+            .unwrap_or_else(|| PathBuf::from("."));
+        base.join("QuickConvert").join("engines")
+    }
+
+    /// Creates an `EngineManager` pointing at `%LocalAppData%\QuickConvert\engines` and `DEFAULT_MANIFEST_URL`.
+    pub fn default_manager() -> Self {
+        Self::new(Self::default_cache_root(), DEFAULT_MANIFEST_URL.to_string())
+    }
+
+    /// Fetches `manifest_url` with a short timeout, falling back cleanly to the embedded manifest on error.
+    pub fn load_manifest(&self) -> EngineManifest {
+        if let Some(remote) = self.fetch_remote_manifest() {
+            if let Ok(mut guard) = self.cached_manifest.write() {
+                *guard = Some(remote.clone());
+            }
+            return remote;
+        }
+        self.fallback_manifest()
+    }
+
+    /// Returns the cached executable path for `id` if present on disk, without touching the network.
+    pub fn executable_path(&self, id: EngineId) -> Option<PathBuf> {
+        let cached = self
+            .cached_manifest
+            .read()
+            .ok()
+            .and_then(|guard| guard.clone());
+        if let Some(manifest) = cached {
+            if let Some(spec) = manifest.engines.iter().find(|spec| spec.id == id) {
+                return self.executable_path_for_spec(spec);
+            }
+        }
+        let fallback = self.fallback_manifest();
+        fallback
+            .engines
+            .iter()
+            .find(|spec| spec.id == id)
+            .and_then(|spec| self.executable_path_for_spec(spec))
+    }
+
+    /// Reports installation status, resolved executable path, and recursive disk usage for each catalog engine.
+    pub fn status_all(&self) -> Vec<EngineStatus> {
+        let manifest = self.current_manifest_for_inspection();
+        manifest
+            .engines
+            .into_iter()
+            .map(|spec| {
+                let executable_path = self.executable_path_for_spec(&spec);
+                let installed = executable_path.is_some();
+                let engine_dir = self.cache_root.join(engine_slug(spec.id));
+                let disk_bytes = dir_size_bytes(&engine_dir);
+                EngineStatus {
+                    spec,
+                    installed,
+                    executable_path,
+                    disk_bytes,
+                }
+            })
+            .collect()
+    }
+
+    /// Ensures `id` is installed in the local cache, verifying SHA-256 before ZIP extraction.
+    pub fn ensure_installed(
+        &self,
+        id: EngineId,
+        cancel: &AtomicBool,
+        on_progress: &dyn Fn(f32),
+    ) -> Result<PathBuf, EngineDownloadError> {
+        if let Some(existing) = self.executable_path(id) {
+            on_progress(1.0);
+            return Ok(existing);
+        }
+
+        check_cancelled(cancel)?;
+
+        let manifest = self.load_manifest();
+        let spec = manifest
+            .engines
+            .into_iter()
+            .find(|entry| entry.id == id)
+            .ok_or(EngineDownloadError::UnknownEngine(id))?;
+
+        let exe_rel_path = validate_spec(&spec)?;
+        let slug = engine_slug(id);
+        std::fs::create_dir_all(&self.cache_root)?;
+
+        let (dl_guard, dl_file) =
+            TempFileGuard::new_in(&self.cache_root, &format!(".dl-{slug}"), "tmp")?;
+        let actual_sha256 = download_and_hash(&spec, dl_file, cancel, on_progress)?;
+
+        check_cancelled(cancel)?;
+
+        let expected_sha256 = spec.sha256.to_ascii_lowercase();
+        if actual_sha256 != expected_sha256 {
+            return Err(EngineDownloadError::ChecksumMismatch {
+                expected: expected_sha256,
+                actual: actual_sha256,
+            });
+        }
+
+        check_cancelled(cancel)?;
+
+        let mut staging_guard =
+            TempDirGuard::new_in(&self.cache_root, &format!(".extract-{slug}"))?;
+        extract_verified_zip(dl_guard.path(), staging_guard.path(), cancel, on_progress)?;
+        drop(dl_guard);
+
+        check_cancelled(cancel)?;
+
+        let staged_exe = staging_guard.path().join(&exe_rel_path);
+        if !staged_exe.is_file() {
+            return Err(EngineDownloadError::MissingExecutable(
+                spec.executable_rel_path,
+            ));
+        }
+
+        let final_dir = self.cache_root.join(slug);
+        atomic_replace_dir(staging_guard.path(), &final_dir, &self.cache_root, slug)?;
+        staging_guard.disarm();
+
+        on_progress(1.0);
+        Ok(final_dir.join(exe_rel_path))
+    }
+
+    /// Removes the cached installation directory for `id`, succeeding if already absent.
+    pub fn remove_engine(&self, id: EngineId) -> io::Result<()> {
+        let dir = self.cache_root.join(engine_slug(id));
+        match std::fs::remove_dir_all(&dir) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(e),
+        }
+    }
+
+    fn fetch_remote_manifest(&self) -> Option<EngineManifest> {
+        let client = reqwest::blocking::Client::builder()
+            .connect_timeout(MANIFEST_TIMEOUT)
+            .timeout(MANIFEST_TIMEOUT)
+            .build()
+            .ok()?;
+        let response = client
+            .get(&self.manifest_url)
+            .send()
+            .ok()?
+            .error_for_status()
+            .ok()?;
+        let mut body = String::new();
+        response
+            .take(MAX_MANIFEST_BYTES)
+            .read_to_string(&mut body)
+            .ok()?;
+        parse_manifest_json(&body).ok()
+    }
+
+    fn fallback_manifest(&self) -> EngineManifest {
+        parse_manifest_json(&self.fallback_json)
+            .or_else(|_| parse_manifest_json(EMBEDDED_MANIFEST_JSON))
+            .unwrap_or(EngineManifest {
+                version: 1,
+                engines: Vec::new(),
+            })
+    }
+
+    fn current_manifest_for_inspection(&self) -> EngineManifest {
+        if let Ok(guard) = self.cached_manifest.read() {
+            if let Some(manifest) = guard.as_ref() {
+                return manifest.clone();
+            }
+        }
+        self.fallback_manifest()
+    }
+
+    fn executable_path_for_spec(&self, spec: &EngineSpec) -> Option<PathBuf> {
+        let rel = sanitize_relative_archive_path(&spec.executable_rel_path).ok()??;
+        let candidate = self.cache_root.join(engine_slug(spec.id)).join(rel);
+        candidate.is_file().then_some(candidate)
+    }
+}
+
+fn parse_manifest_json(raw: &str) -> Result<EngineManifest, EngineDownloadError> {
+    let manifest: EngineManifest = serde_json::from_str(raw)
+        .map_err(|e| EngineDownloadError::InvalidManifest(format!("invalid JSON: {e}")))?;
+    if manifest.version != 1 {
+        return Err(EngineDownloadError::InvalidManifest(format!(
+            "unsupported manifest version {}",
+            manifest.version
+        )));
+    }
+    if manifest.engines.is_empty() {
+        return Err(EngineDownloadError::InvalidManifest(
+            "manifest contains no engines".into(),
+        ));
+    }
+    Ok(manifest)
+}
+
+fn validate_spec(spec: &EngineSpec) -> Result<PathBuf, EngineDownloadError> {
+    if spec.sha256.len() != 64 || !spec.sha256.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(EngineDownloadError::InvalidManifest(format!(
+            "invalid sha256 digest for {:?}",
+            spec.id
+        )));
+    }
+    if !(spec.url.starts_with("https://") || spec.url.starts_with("http://")) {
+        return Err(EngineDownloadError::InvalidManifest(format!(
+            "unsupported download URL for {:?}",
+            spec.id
+        )));
+    }
+    match sanitize_relative_archive_path(&spec.executable_rel_path) {
+        Ok(Some(rel)) => Ok(rel),
+        Ok(None) | Err(_) => Err(EngineDownloadError::InvalidManifest(format!(
+            "invalid executable_rel_path for {:?}",
+            spec.id
+        ))),
+    }
+}
+
+fn download_and_hash(
+    spec: &EngineSpec,
+    file: File,
+    cancel: &AtomicBool,
+    on_progress: &dyn Fn(f32),
+) -> Result<String, EngineDownloadError> {
+    check_cancelled(cancel)?;
+
+    let client = reqwest::blocking::Client::builder()
+        .connect_timeout(DOWNLOAD_CONNECT_TIMEOUT)
+        .build()
+        .map_err(|e| EngineDownloadError::Network(e.to_string()))?;
+
+    let mut response = client
+        .get(&spec.url)
+        .send()
+        .and_then(|r| r.error_for_status())
+        .map_err(|e| EngineDownloadError::Network(e.to_string()))?;
+
+    let expected_total = response
+        .content_length()
+        .filter(|&n| n > 0)
+        .unwrap_or_else(|| u64::from(spec.approx_size_mb).saturating_mul(1024 * 1024));
+
+    let mut writer = BufWriter::new(file);
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; DOWNLOAD_CHUNK_SIZE];
+    let mut downloaded: u64 = 0;
+
+    loop {
+        check_cancelled(cancel)?;
+        let n = response
+            .read(&mut buf)
+            .map_err(|e| EngineDownloadError::Network(e.to_string()))?;
+        if n == 0 {
+            break;
+        }
+        check_cancelled(cancel)?;
+        hasher.update(&buf[..n]);
+        writer.write_all(&buf[..n])?;
+        downloaded = downloaded.saturating_add(n as u64);
+
+        let fraction = if expected_total > 0 {
+            (downloaded as f64 / expected_total as f64).clamp(0.0, 1.0) as f32 * 0.85
+        } else {
+            0.1
+        };
+        on_progress(fraction);
+    }
+
+    writer.flush()?;
+    Ok(hex::encode(hasher.finalize()))
+}
+
+fn extract_verified_zip(
+    zip_path: &Path,
+    staging_dir: &Path,
+    cancel: &AtomicBool,
+    on_progress: &dyn Fn(f32),
+) -> Result<(), EngineDownloadError> {
+    let file = File::open(zip_path)?;
+    let mut archive = ZipArchive::new(BufReader::new(file))
+        .map_err(|e| EngineDownloadError::InvalidArchive(format!("corrupt ZIP archive: {e}")))?;
+
+    let total_entries = archive.len();
+    let mut total_extracted_bytes: u64 = 0;
+    let mut buf = [0u8; DOWNLOAD_CHUNK_SIZE];
+
+    for idx in 0..total_entries {
+        check_cancelled(cancel)?;
+        let mut entry = archive
+            .by_index(idx)
+            .map_err(|e| EngineDownloadError::InvalidArchive(format!("invalid ZIP entry: {e}")))?;
+
+        if entry
+            .unix_mode()
+            .is_some_and(|mode| (mode & 0o170000) == 0o120000)
+        {
+            return Err(EngineDownloadError::InvalidArchive(
+                "symlink entries are not allowed in engine archives".into(),
+            ));
+        }
+
+        let raw_name = entry
+            .name()
+            .map_err(|e| {
+                EngineDownloadError::InvalidArchive(format!("invalid ZIP entry name: {e}"))
+            })?
+            .into_owned();
+        let Some(rel_path) = sanitize_relative_archive_path(&raw_name)
+            .map_err(EngineDownloadError::InvalidArchive)?
+        else {
+            continue;
+        };
+
+        let target_path = staging_dir.join(rel_path);
+        if entry.is_dir() {
+            std::fs::create_dir_all(&target_path)?;
+        } else {
+            if let Some(parent) = target_path.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            let out_file = File::create(&target_path)?;
+            let mut writer = BufWriter::new(out_file);
+            loop {
+                check_cancelled(cancel)?;
+                let n = entry.read(&mut buf).map_err(|e| {
+                    EngineDownloadError::InvalidArchive(format!(
+                        "corrupt ZIP entry stream for {raw_name}: {e}"
+                    ))
+                })?;
+                if n == 0 {
+                    break;
+                }
+                total_extracted_bytes = total_extracted_bytes.saturating_add(n as u64);
+                if total_extracted_bytes > MAX_EXTRACTED_BYTES {
+                    return Err(EngineDownloadError::InvalidArchive(
+                        "archive exceeds maximum permitted extracted size".into(),
+                    ));
+                }
+                writer.write_all(&buf[..n])?;
+            }
+            writer.flush()?;
+        }
+
+        if total_entries > 0 {
+            let frac = 0.85 + 0.13 * ((idx + 1) as f32 / total_entries as f32);
+            on_progress(frac);
+        }
+    }
+
+    Ok(())
+}
+
+/// Validates and normalizes an archive-relative member path, rejecting all Zip-Slip and Windows escape vectors.
+fn sanitize_relative_archive_path(raw: &str) -> Result<Option<PathBuf>, String> {
+    if raw.is_empty() {
+        return Ok(None);
+    }
+    if raw.starts_with('/') || raw.starts_with('\\') {
+        return Err(format!("absolute archive path not permitted: {raw}"));
+    }
+    if raw
+        .chars()
+        .any(|c| c.is_control() || matches!(c, ':' | '<' | '>' | '"' | '|' | '?' | '*'))
+    {
+        return Err(format!("unsafe characters in archive path: {raw}"));
+    }
+
+    let normalized = raw.replace('\\', "/");
+    let mut rel = PathBuf::new();
+    let mut count = 0usize;
+
+    for seg in normalized.split('/') {
+        if seg.is_empty() || seg == "." {
+            continue;
+        }
+        if seg == ".." {
+            return Err(format!("path traversal in archive path: {raw}"));
+        }
+        if seg.ends_with(['.', ' ']) {
+            return Err(format!(
+                "trailing dot or space in archive path segment: {raw}"
+            ));
+        }
+        rel.push(seg);
+        count += 1;
+    }
+
+    if count == 0 {
+        Ok(None)
+    } else {
+        Ok(Some(rel))
+    }
+}
+
+fn atomic_replace_dir(
+    staging_dir: &Path,
+    final_dir: &Path,
+    cache_root: &Path,
+    slug: &str,
+) -> io::Result<()> {
+    match std::fs::symlink_metadata(final_dir) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => std::fs::rename(staging_dir, final_dir),
+        Ok(_) => {
+            let pid = std::process::id();
+            let backup_path = loop {
+                let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+                let candidate = cache_root.join(format!(".old-{slug}-{pid}-{seq}"));
+                match std::fs::symlink_metadata(&candidate) {
+                    Ok(_) => continue,
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => break candidate,
+                    Err(e) => return Err(e),
+                }
+            };
+
+            std::fs::rename(final_dir, &backup_path)?;
+            match std::fs::rename(staging_dir, final_dir) {
+                Ok(()) => {
+                    remove_path_best_effort(&backup_path);
+                    Ok(())
+                }
+                Err(err) => {
+                    let _ = std::fs::rename(&backup_path, final_dir);
+                    Err(err)
+                }
+            }
+        }
+        Err(e) => Err(e),
+    }
+}
+
+fn remove_path_best_effort(path: &Path) {
+    if let Ok(meta) = std::fs::symlink_metadata(path) {
+        if meta.is_dir() {
+            let _ = std::fs::remove_dir_all(path);
+        } else {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
+fn dir_size_bytes(path: &Path) -> u64 {
+    let Ok(entries) = std::fs::read_dir(path) else {
+        return 0;
+    };
+    let mut total: u64 = 0;
+    for entry in entries.flatten() {
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
+        if file_type.is_symlink() {
+            continue;
+        }
+        if file_type.is_file() {
+            total = total.saturating_add(entry.metadata().map(|m| m.len()).unwrap_or(0));
+        } else if file_type.is_dir() {
+            total = total.saturating_add(dir_size_bytes(&entry.path()));
+        }
+    }
+    total
+}
+
+fn check_cancelled(cancel: &AtomicBool) -> Result<(), EngineDownloadError> {
+    if cancel.load(Ordering::Relaxed) {
+        Err(EngineDownloadError::Cancelled)
+    } else {
+        Ok(())
+    }
+}
+
+fn engine_slug(id: EngineId) -> &'static str {
+    match id {
+        EngineId::Builtin => "builtin",
+        EngineId::MsOffice => "ms_office",
+        EngineId::Ffmpeg => "ffmpeg",
+        EngineId::LibreOffice => "libreoffice",
+        EngineId::PdfRenderer => "pdf_renderer",
+        EngineId::ImageMagick => "imagemagick",
+    }
+}
+
+struct TempFileGuard {
+    path: PathBuf,
+}
+
+impl TempFileGuard {
+    fn new_in(dir: &Path, prefix: &str, ext: &str) -> io::Result<(Self, File)> {
+        let pid = std::process::id();
+        loop {
+            let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+            let candidate = dir.join(format!("{prefix}-{pid}-{seq}.{ext}"));
+            match OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&candidate)
+            {
+                Ok(file) => return Ok((Self { path: candidate }, file)),
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(e),
+            }
+        }
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+struct TempDirGuard {
+    path: PathBuf,
+    active: bool,
+}
+
+impl TempDirGuard {
+    fn new_in(dir: &Path, prefix: &str) -> io::Result<Self> {
+        let pid = std::process::id();
+        loop {
+            let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+            let candidate = dir.join(format!("{prefix}-{pid}-{seq}"));
+            match std::fs::create_dir(&candidate) {
+                Ok(()) => {
+                    return Ok(Self {
+                        path: candidate,
+                        active: true,
+                    });
+                }
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(e),
+            }
+        }
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+
+    fn disarm(&mut self) {
+        self.active = false;
+    }
+}
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        if self.active {
+            let _ = std::fs::remove_dir_all(&self.path);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn embedded_manifest_parses_all_expected_engines() {
+        let manifest = parse_manifest_json(EMBEDDED_MANIFEST_JSON).unwrap();
+        assert_eq!(manifest.version, 1);
+        assert_eq!(manifest.engines.len(), 4);
+        assert!(manifest.engines.iter().any(|e| e.id == EngineId::Ffmpeg));
+        assert!(manifest
+            .engines
+            .iter()
+            .any(|e| e.id == EngineId::LibreOffice));
+        assert!(manifest
+            .engines
+            .iter()
+            .any(|e| e.id == EngineId::PdfRenderer));
+        assert!(manifest
+            .engines
+            .iter()
+            .any(|e| e.id == EngineId::ImageMagick));
+    }
+
+    #[test]
+    fn sanitize_relative_archive_path_blocks_traversal_drive_ads_and_control_bytes() {
+        assert_eq!(
+            sanitize_relative_archive_path("bin/ffmpeg.exe").unwrap(),
+            Some(PathBuf::from("bin").join("ffmpeg.exe"))
+        );
+        assert_eq!(
+            sanitize_relative_archive_path("./bin/ffmpeg.exe").unwrap(),
+            Some(PathBuf::from("bin").join("ffmpeg.exe"))
+        );
+        assert_eq!(sanitize_relative_archive_path(".").unwrap(), None);
+
+        for evil in [
+            "../escape.exe",
+            "bin/../../escape.exe",
+            r"..\escape.exe",
+            "/abs/escape.exe",
+            r"\abs\escape.exe",
+            r"\\server\share\evil.exe",
+            r"C:\Windows\evil.exe",
+            "C:/evil.exe",
+            "C:relative.exe",
+            "bin/ffmpeg.exe:Zone.Identifier",
+            "bad\0name.exe",
+            "bad\nname.exe",
+            "bad<name>|?*.exe",
+            "trailing.",
+            "trailing ",
+        ] {
+            assert!(
+                sanitize_relative_archive_path(evil).is_err(),
+                "expected rejection for {evil:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn default_cache_root_points_to_quickconvert_engines() {
+        let root = EngineManager::default_cache_root();
+        assert!(root.ends_with(Path::new("QuickConvert").join("engines")));
+    }
+}
