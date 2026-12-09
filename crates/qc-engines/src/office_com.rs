@@ -80,9 +80,13 @@ if ($failed) { exit 1 }"#;
 const POWERPOINT_SCRIPT: &str = r#"$ErrorActionPreference = 'Stop'
 $app = $null
 $pres = $null
+$hadOpen = $false
+$prevAlerts = $null
 $failed = $false
 try {
     $app = New-Object -ComObject PowerPoint.Application
+    $hadOpen = ($app.Presentations.Count -gt 0)
+    try { $prevAlerts = $app.DisplayAlerts } catch {}
     try { $app.DisplayAlerts = 1 } catch {}
     $pres = $app.Presentations.Open($env:QC_SRC_PATH, -1, 0, 0)
     $pres.SaveAs($env:QC_DST_PATH, [int]$env:QC_FORMAT_CODE)
@@ -95,7 +99,14 @@ try {
         try { [void][System.Runtime.InteropServices.Marshal]::ReleaseComObject($pres) } catch {}
     }
     if ($null -ne $app) {
-        try { $app.Quit() } catch {}
+        if ($hadOpen -and $null -ne $prevAlerts) {
+            try { $app.DisplayAlerts = $prevAlerts } catch {}
+        }
+        try {
+            if (-not $hadOpen -and $app.Presentations.Count -eq 0) {
+                $app.Quit()
+            }
+        } catch {}
         try { [void][System.Runtime.InteropServices.Marshal]::ReleaseComObject($app) } catch {}
     }
     [GC]::Collect()
@@ -547,5 +558,24 @@ mod tests {
             conv.convert(&cancelled_job, &active, &|_| {}),
             Err(ConversionError::Io(_))
         ));
+    }
+
+    #[test]
+    fn powerpoint_script_guards_quit_against_existing_open_presentations() {
+        let spec = build_office_command(
+            OfficeApp::PowerPoint,
+            Path::new("deck.pptx"),
+            Path::new("deck.pdf"),
+            Format::Pdf,
+        );
+        assert!(spec
+            .script
+            .contains("$hadOpen = ($app.Presentations.Count -gt 0)"));
+        assert!(spec.script.contains("$prevAlerts = $app.DisplayAlerts"));
+        assert!(spec.script.contains("if ($hadOpen"));
+        assert!(spec.script.contains("$app.DisplayAlerts = $prevAlerts"));
+        assert!(spec
+            .script
+            .contains("-not $hadOpen -and $app.Presentations.Count -eq 0"));
     }
 }
