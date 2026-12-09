@@ -3,10 +3,14 @@
 pub mod archive_conv;
 pub mod data_conv;
 pub mod image_conv;
+pub mod office_com;
 
 pub use archive_conv::Tier1ArchiveConverter;
 pub use data_conv::Tier1DataConverter;
 pub use image_conv::Tier1ImageConverter;
+pub use office_com::{
+    InstalledOffice, OfficeApp, OfficeCommandSpec, OfficeDetector, Tier2OfficeConverter,
+};
 
 pub fn crate_name() -> &'static str {
     env!("CARGO_PKG_NAME")
