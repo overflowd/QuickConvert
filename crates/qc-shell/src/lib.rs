@@ -2,9 +2,14 @@
 //! and Named Pipe multi-file batch coordination).
 
 pub mod batch;
+pub mod notify;
 pub mod reg_menu;
 
 pub use batch::{aggregate_invocation, max_parallelism_for, run_batch, BatchConfig, BatchRole};
+pub use notify::{
+    NotificationPolicy, Notifier, ToastKind, TrayAction, TrayHandle, WindowsToastNotifier,
+    APP_USER_MODEL_ID, SHORT_JOB_THRESHOLD_MS,
+};
 pub use reg_menu::{RegistryMenuManager, ShellError, PRODUCTION_ROOT_SUBKEY, VERB_NAME};
 
 pub fn crate_name() -> &'static str {
