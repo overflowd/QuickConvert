@@ -170,6 +170,21 @@ mod tests {
         ]))
         .is_err());
 
+        assert_eq!(
+            parse_args(to_args(&[
+                "quickconvert.exe",
+                "convert",
+                "--to",
+                "doc",
+                "report.docx",
+            ]))
+            .unwrap(),
+            CliCommand::Convert {
+                target: Format::Doc,
+                path: PathBuf::from("report.docx"),
+            }
+        );
+
         assert!(parse_args(to_args(&[
             "quickconvert.exe",
             "convert",

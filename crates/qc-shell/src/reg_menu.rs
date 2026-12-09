@@ -1,6 +1,7 @@
 //! `HKCU` classic Windows Explorer cascading context menu registration and
 //! manifest-tracked cleanup.
 
+use crate::notify::APP_USER_MODEL_ID;
 use qc_core::config::AppConfig;
 use qc_core::format::{registry_input_extensions, Format, MAX_SUBMENU_ITEMS};
 use qc_core::i18n::LocaleCatalog;
@@ -17,6 +18,11 @@ pub const VERB_NAME: &str = "QuickConvert";
 
 /// Production per-user registry root for Windows Explorer file-association verbs.
 pub const PRODUCTION_ROOT_SUBKEY: &str = r"Software\Classes\SystemFileAssociations";
+
+/// Production per-user registry subkey for QuickConvert's Application User Model ID.
+pub const PRODUCTION_AUMID_SUBKEY: &str = r"Software\Classes\AppUserModelId\QuickConvert.App";
+
+const APP_DISPLAY_NAME: &str = "QuickConvert";
 
 /// `CommandFlags` value (`ECF_SEPARATORBEFORE`) that draws a separator above the item.
 const COMMAND_FLAG_SEPARATOR_BEFORE: u32 = 0x20;
@@ -43,6 +49,7 @@ struct TrackingManifest {
 #[derive(Debug, Clone)]
 pub struct RegistryMenuManager {
     root_subkey: String,
+    aumid_subkey: String,
     tracking_file: PathBuf,
 }
 
@@ -51,6 +58,7 @@ impl RegistryMenuManager {
     pub fn production(tracking_file: PathBuf) -> Self {
         Self {
             root_subkey: PRODUCTION_ROOT_SUBKEY.to_string(),
+            aumid_subkey: PRODUCTION_AUMID_SUBKEY.to_string(),
             tracking_file,
         }
     }
@@ -72,10 +80,21 @@ impl RegistryMenuManager {
     /// Creates a manager targeting a custom `HKCU` root subkey (used by isolated tests).
     pub fn with_custom_root(root_subkey: String, tracking_file: PathBuf) -> Self {
         let trimmed = root_subkey.trim_matches('\\').to_string();
+        let aumid_subkey = if trimmed.is_empty() {
+            format!(r"_AppUserModelId\{APP_USER_MODEL_ID}")
+        } else {
+            format!(r"{trimmed}\_AppUserModelId\{APP_USER_MODEL_ID}")
+        };
         Self {
             root_subkey: trimmed,
+            aumid_subkey,
             tracking_file,
         }
+    }
+
+    /// Returns the `HKCU` subkey where `QuickConvert.App` AUMID metadata is registered.
+    pub fn aumid_subkey(&self) -> &str {
+        &self.aumid_subkey
     }
 
     /// Registers cascading `QuickConvert` verbs for all currently enabled extensions and
@@ -113,6 +132,10 @@ impl RegistryMenuManager {
         }
 
         let hkcu = RegKey::predef(HKEY_CURRENT_USER);
+
+        let (aumid_key, _) = create_reg_key(&hkcu, &self.aumid_subkey)?;
+        set_reg_value(&aumid_key, "DisplayName", &APP_DISPLAY_NAME, &self.aumid_subkey)?;
+        set_reg_value(&aumid_key, "IconUri", &exe_str, &self.aumid_subkey)?;
 
         // Remove stale verb keys for any previously tracked or known extension now disabled.
         let mut candidates = prev_tracked;
@@ -196,6 +219,7 @@ impl RegistryMenuManager {
                 removed += 1;
             }
         }
+        delete_subkey_tree_if_exists(&hkcu, &self.aumid_subkey)?;
 
         match std::fs::remove_file(&self.tracking_file) {
             Ok(()) => {}

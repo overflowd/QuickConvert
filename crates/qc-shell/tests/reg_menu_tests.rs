@@ -1,7 +1,10 @@
 use qc_core::config::{AppConfig, LanguageMode};
 use qc_core::format::{Category, MAX_SUBMENU_ITEMS};
 use qc_core::i18n::LocaleCatalog;
-use qc_shell::{RegistryMenuManager, ShellError, PRODUCTION_ROOT_SUBKEY, VERB_NAME};
+use qc_shell::{
+    RegistryMenuManager, ShellError, APP_USER_MODEL_ID, PRODUCTION_AUMID_SUBKEY,
+    PRODUCTION_ROOT_SUBKEY, VERB_NAME,
+};
 use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -89,6 +92,20 @@ fn register_writes_cascading_menu_quotes_unicode_exe_and_enforces_16_item_cap() 
         "expected > 10 registered extensions, got {count}"
     );
     assert!(root.tracking_file().exists(), "tracking file must exist");
+
+    // Verify AUMID registration inside the isolated test root.
+    let expected_aumid_path = format!(r"{}\_AppUserModelId\{APP_USER_MODEL_ID}", root.subkey);
+    assert_eq!(manager.aumid_subkey(), expected_aumid_path);
+    let aumid_key = hkcu
+        .open_subkey_with_flags(&expected_aumid_path, KEY_READ)
+        .expect("open QuickConvert.App AUMID key");
+    let display_name: String = aumid_key.get_value("DisplayName").expect("DisplayName");
+    let icon_uri: String = aumid_key.get_value("IconUri").expect("IconUri");
+    assert_eq!(display_name, "QuickConvert");
+    assert_eq!(
+        icon_uri,
+        r"C:\Users\Şükrü\App Data\QuickConvert\quickconvert.exe"
+    );
 
     // Verify .jpg\shell\QuickConvert metadata and quoting.
     let jpg_verb_path = format!(r"{}\.jpg\shell\{VERB_NAME}", root.subkey);
@@ -233,6 +250,11 @@ fn register_writes_cascading_menu_quotes_unicode_exe_and_enforces_16_item_cap() 
         !root.tracking_file().exists(),
         "tracking file must be deleted on unregister"
     );
+    assert!(
+        hkcu.open_subkey_with_flags(&expected_aumid_path, KEY_READ)
+            .is_err(),
+        "AUMID key must be deleted on unregister"
+    );
 
     let root_key = hkcu
         .open_subkey_with_flags(&root.subkey, KEY_READ)
@@ -297,9 +319,21 @@ fn rejects_invalid_exe_paths_and_exposes_production_constants() {
         PRODUCTION_ROOT_SUBKEY,
         r"Software\Classes\SystemFileAssociations"
     );
+    assert_eq!(
+        PRODUCTION_AUMID_SUBKEY,
+        r"Software\Classes\AppUserModelId\QuickConvert.App"
+    );
 
     let root = TestRegistryRoot::new();
     let manager = root.manager();
+    assert_eq!(
+        manager.aumid_subkey(),
+        format!(r"{}\_AppUserModelId\{APP_USER_MODEL_ID}", root.subkey)
+    );
+    assert_eq!(
+        RegistryMenuManager::production(root.tracking_file()).aumid_subkey(),
+        PRODUCTION_AUMID_SUBKEY
+    );
     let config = AppConfig::default();
     let catalog = LocaleCatalog::resolve(LanguageMode::English, Some("en-US"));
 

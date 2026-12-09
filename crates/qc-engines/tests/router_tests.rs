@@ -90,6 +90,12 @@ fn router_prefers_tier1_then_tier2_when_enabled_then_tier3() {
     );
     assert_eq!(
         office_word_enabled
+            .required_engine(Format::Docx, Format::Doc)
+            .unwrap(),
+        EngineId::MsOffice
+    );
+    assert_eq!(
+        office_word_enabled
             .required_engine(Format::Xlsx, Format::Pdf)
             .unwrap(),
         EngineId::LibreOffice
@@ -116,12 +122,24 @@ fn router_prefers_tier1_then_tier2_when_enabled_then_tier3() {
             .unwrap(),
         EngineId::LibreOffice
     );
+    assert_eq!(
+        office_disabled
+            .required_engine(Format::Docx, Format::Doc)
+            .unwrap(),
+        EngineId::LibreOffice
+    );
 
     let no_office =
         EngineRouter::with_installed_office(true, InstalledOffice::default(), Arc::clone(&manager));
     assert_eq!(
         no_office
             .required_engine(Format::Docx, Format::Pdf)
+            .unwrap(),
+        EngineId::LibreOffice
+    );
+    assert_eq!(
+        no_office
+            .required_engine(Format::Docx, Format::Doc)
             .unwrap(),
         EngineId::LibreOffice
     );
@@ -172,7 +190,7 @@ fn router_prefers_tier1_then_tier2_when_enabled_then_tier3() {
         (Format::Jpg, Format::Jpg),
         (Format::Mp3, Format::Mp4),
         (Format::Png, Format::Heic),
-        (Format::Docx, Format::Doc),
+        (Format::Xlsx, Format::Doc),
         (Format::Pdf, Format::Docx),
     ] {
         assert!(matches!(

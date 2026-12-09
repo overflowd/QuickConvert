@@ -26,8 +26,8 @@ QuickConvert registers per-extension cascading verbs under `HKCU\Software\Classe
 
 | Category | Formats | Notes |
 | --- | --- | --- |
-| **Images** | `JPG`, `PNG`, `WebP`, `AVIF`, `BMP`, `GIF`, `TIFF`, `ICO` (input & output); `HEIC/HEIF`, `SVG`, `PSD` (input-only); `PDF` (output from any image) | `HEIC/HEIF` & `PSD` inputs use on-demand ImageMagick; all other image conversions and image-to-`PDF` work offline via Tier 1. |
-| **Documents & Data** | `DOC` → `PDF`, `DOCX`; `DOCX`, `XLS`, `XLSX`, `PPT`, `PPTX`, `ODT`, `ODS`, `ODP`, `RTF` → `PDF`; `PDF` → `PNG`, `JPG`, `WebP`, `TXT`; `MD` ↔ `HTML` ↔ `TXT`; `JSON` ↔ `YAML` ↔ `CSV` ↔ `XML` | `DOC`, `XLS`, `XLSX`, `PPT`, `PPTX`, `ODT`, `ODS`, `ODP`, and `RTF` are input-only in v1. `PDF → TXT`, `MD/HTML/TXT`, and `JSON/YAML/CSV/XML` work offline via Tier 1. |
+| **Images** | `JPG`, `PNG`, `WebP`, `AVIF`, `BMP`, `GIF`, `TIFF`, `ICO` (input & output); `HEIC/HEIF`, `SVG`, `PSD` (input-only); `PDF` (output from any image) | `AVIF` encoding/output runs offline via Tier 1, while `AVIF`, `HEIC/HEIF`, and `PSD` inputs route through on-demand ImageMagick (`Tier 3`); all other image conversions and image-to-`PDF` work offline via Tier 1. |
+| **Documents & Data** | `DOC` ↔ `DOCX`; `DOC`, `DOCX`, `XLS`, `XLSX`, `PPT`, `PPTX`, `ODT`, `ODS`, `ODP`, `RTF` → `PDF`; `PDF` → `PNG`, `JPG`, `WebP`, `TXT`; `MD` ↔ `HTML` ↔ `TXT`; `JSON` ↔ `YAML` ↔ `CSV` ↔ `XML` | `XLS`, `XLSX`, `PPT`, `PPTX`, `ODT`, `ODS`, `ODP`, and `RTF` are input-only in v1. `PDF → TXT`, `MD/HTML/TXT`, and `JSON/YAML/CSV/XML` work offline via Tier 1. |
 | **Audio & Video** | Video: `MP4`, `MKV`, `MOV`, `WebM`, `AVI` (convert between video formats, to `GIF`, or extract to any audio target)<br>Audio: `MP3`, `WAV`, `FLAC`, `OGG`, `M4A`, `AAC`, `OPUS` | Powered by on-demand FFmpeg (`Tier 3`). |
 | **Archives** | `ZIP`, `7Z`, `TAR`, `TAR.GZ` (`.tar.gz`, `.tgz`, `.gz`) | See `.gz` handling note below. Powered offline by Tier 1. |
 
@@ -40,7 +40,7 @@ QuickConvert registers per-extension cascading verbs under `HKCU\Software\Classe
 User files **never leave your computer**. There is no telemetry and no remote file processing. Network access is used only when needed to fetch [`engines.json`](engines.json) and download SHA-256-verified portable tools for Tier 3 formats.
 
 1. **Tier 1 — Built-in (Pure Rust, Offline Immediately):**
-   Handles `JPG`, `PNG`, `WebP`, `AVIF`, `BMP`, `GIF`, `TIFF`, `ICO`, `SVG` input, raster-to-`PDF`, `PDF → TXT`, `MD/HTML/TXT`, `JSON/YAML/CSV/XML`, and `ZIP/7Z/TAR/TAR.GZ` directly inside `quickconvert.exe`.
+   Handles `JPG`, `PNG`, `WebP`, `BMP`, `GIF`, `TIFF`, `ICO`, `AVIF` encoding/output, `SVG` input, raster-to-`PDF`, `PDF → TXT`, `MD/HTML/TXT`, `JSON/YAML/CSV/XML`, and `ZIP/7Z/TAR/TAR.GZ` directly inside `quickconvert.exe`.
 2. **Tier 2 — Installed Microsoft Office (Optional, 0 MB Download):**
    Uses installed Microsoft Word, Excel, or PowerPoint via hidden COM automation when enabled in Settings (`Use installed Microsoft Office when available`).
 3. **Tier 3 — On-Demand Portable CLI Engines:**
@@ -48,7 +48,7 @@ User files **never leave your computer**. There is no telemetry and no remote fi
    - **FFmpeg** — Audio & video conversions
    - **LibreOffice Portable** — Fallback for Office/ODF/RTF documents when Microsoft Office is not installed or disabled
    - **Poppler PDF Renderer** (`pdftoppm`) — `PDF → PNG / JPG / WebP`
-   - **ImageMagick** — `HEIC/HEIF` and `PSD` inputs
+   - **ImageMagick** — `AVIF`, `HEIC/HEIF`, and `PSD` inputs
 
 ---
 

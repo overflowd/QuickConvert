@@ -319,7 +319,11 @@ impl CliEngineConverter {
         {
             return Some(EngineId::Ffmpeg);
         }
-        if (is_office_doc(src) && dst == Format::Pdf) || (src == Format::Doc && dst == Format::Docx)
+        if (is_office_doc(src) && dst == Format::Pdf)
+            || matches!(
+                (src, dst),
+                (Format::Doc, Format::Docx) | (Format::Docx, Format::Doc)
+            )
         {
             return Some(EngineId::LibreOffice);
         }

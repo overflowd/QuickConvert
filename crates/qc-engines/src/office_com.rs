@@ -3,6 +3,7 @@
 use qc_core::converter::{ConversionError, ConversionJob, Converter, EngineId};
 use qc_core::format::Format;
 use qc_core::output::{AtomicOutputFile, ConversionOutput};
+use std::ffi::OsStr;
 use std::io::Read;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -31,6 +32,7 @@ try {
     $app = New-Object -ComObject Word.Application
     $app.Visible = $false
     $app.DisplayAlerts = 0
+    try { $app.AutomationSecurity = 3 } catch {}
     $doc = $app.Documents.Open($env:QC_SRC_PATH, $false, $true)
     $doc.SaveAs2([ref]$env:QC_DST_PATH, [ref][int]$env:QC_FORMAT_CODE)
 } catch {
@@ -58,6 +60,7 @@ try {
     $app = New-Object -ComObject Excel.Application
     $app.Visible = $false
     $app.DisplayAlerts = 0
+    try { $app.AutomationSecurity = 3 } catch {}
     $wb = $app.Workbooks.Open($env:QC_SRC_PATH, 0, $true)
     $wb.ExportAsFixedFormat([int]$env:QC_FORMAT_CODE, $env:QC_DST_PATH)
 } catch {
@@ -82,12 +85,15 @@ $app = $null
 $pres = $null
 $hadOpen = $false
 $prevAlerts = $null
+$prevSecurity = $null
 $failed = $false
 try {
     $app = New-Object -ComObject PowerPoint.Application
     $hadOpen = ($app.Presentations.Count -gt 0)
     try { $prevAlerts = $app.DisplayAlerts } catch {}
     try { $app.DisplayAlerts = 1 } catch {}
+    try { $prevSecurity = $app.AutomationSecurity } catch {}
+    try { $app.AutomationSecurity = 3 } catch {}
     $pres = $app.Presentations.Open($env:QC_SRC_PATH, -1, 0, 0)
     $pres.SaveAs($env:QC_DST_PATH, [int]$env:QC_FORMAT_CODE)
 } catch {
@@ -101,6 +107,9 @@ try {
     if ($null -ne $app) {
         if ($hadOpen -and $null -ne $prevAlerts) {
             try { $app.DisplayAlerts = $prevAlerts } catch {}
+        }
+        if ($hadOpen -and $null -ne $prevSecurity) {
+            try { $app.AutomationSecurity = $prevSecurity } catch {}
         }
         try {
             if (-not $hadOpen -and $app.Presentations.Count -eq 0) {
@@ -173,13 +182,28 @@ fn has_clsid_key(subkey: &str) -> bool {
 /// Process specification for invoking Office COM automation without shell interpolation.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OfficeCommandSpec {
-    pub program: &'static str,
+    pub program: PathBuf,
     pub args: Vec<String>,
     pub script: &'static str,
     pub env_src: PathBuf,
     pub env_dst: PathBuf,
     pub env_format_code: u32,
     pub creation_flags: u32,
+}
+
+fn resolve_powershell_exe() -> PathBuf {
+    resolve_powershell_exe_from(std::env::var_os("SystemRoot").as_deref())
+}
+
+fn resolve_powershell_exe_from(system_root: Option<&OsStr>) -> PathBuf {
+    let root = system_root
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
+    root.join("System32")
+        .join("WindowsPowerShell")
+        .join("v1.0")
+        .join("powershell.exe")
 }
 
 pub(crate) fn build_office_command(
@@ -202,7 +226,7 @@ pub(crate) fn build_office_command(
     };
 
     OfficeCommandSpec {
-        program: "powershell.exe",
+        program: resolve_powershell_exe(),
         args: vec![
             "-NoProfile".to_string(),
             "-NonInteractive".to_string(),
@@ -296,7 +320,7 @@ impl Converter for Tier2OfficeConverter {
         let staged = AtomicOutputFile::new_near(&abs_src, job.target.extension())?;
         let spec = build_office_command(app, &abs_src, staged.temp_path(), job.target);
 
-        let mut cmd = Command::new(spec.program);
+        let mut cmd = Command::new(&spec.program);
         cmd.args(&spec.args)
             .env("QC_SRC_PATH", &spec.env_src)
             .env("QC_DST_PATH", &spec.env_dst)
@@ -310,7 +334,7 @@ impl Converter for Tier2OfficeConverter {
             .spawn()
             .map_err(|e| ConversionError::ExternalToolFailed {
                 engine: EngineId::MsOffice,
-                detail: format!("failed to launch {}: {e}", spec.program),
+                detail: format!("failed to launch {}: {e}", spec.program.display()),
             })?;
 
         on_progress(0.35);
@@ -469,7 +493,14 @@ mod tests {
         let evil_dst = Path::new(r"C:\Users\Şükrü\My Docs & (2026)\.qc-tmp-1-0.pdf");
 
         let spec = build_office_command(OfficeApp::Word, evil_src, evil_dst, Format::Pdf);
-        assert_eq!(spec.program, "powershell.exe");
+        assert_eq!(spec.program, resolve_powershell_exe());
+        assert!(spec.program.is_absolute());
+        assert!(spec.program.ends_with(
+            Path::new("System32")
+                .join("WindowsPowerShell")
+                .join("v1.0")
+                .join("powershell.exe")
+        ));
         assert!(!spec.script.contains("Start-Process"));
         assert!(!spec.script.contains("Şükrü"));
         assert!(!spec.script.contains("calc"));
@@ -577,5 +608,68 @@ mod tests {
         assert!(spec
             .script
             .contains("-not $hadOpen -and $app.Presentations.Count -eq 0"));
+        assert!(spec.script.contains("$prevSecurity = $app.AutomationSecurity"));
+        assert!(spec.script.contains("$app.AutomationSecurity = $prevSecurity"));
+    }
+
+    #[test]
+    fn powershell_path_resolves_system_root_and_scripts_disable_macros_and_parse_cleanly() {
+        assert_eq!(
+            resolve_powershell_exe_from(Some(OsStr::new(r"D:\WinOS"))),
+            PathBuf::from(r"D:\WinOS\System32\WindowsPowerShell\v1.0\powershell.exe")
+        );
+        assert_eq!(
+            resolve_powershell_exe_from(Some(OsStr::new(""))),
+            PathBuf::from(r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe")
+        );
+        assert_eq!(
+            resolve_powershell_exe_from(None),
+            PathBuf::from(r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe")
+        );
+
+        let ps_exe = resolve_powershell_exe();
+        assert!(
+            ps_exe.is_file(),
+            "resolved powershell.exe must exist on Windows: {}",
+            ps_exe.display()
+        );
+
+        for (label, script, open_needle) in [
+            ("WORD_SCRIPT", WORD_SCRIPT, "$app.Documents.Open("),
+            ("EXCEL_SCRIPT", EXCEL_SCRIPT, "$app.Workbooks.Open("),
+            (
+                "POWERPOINT_SCRIPT",
+                POWERPOINT_SCRIPT,
+                "$app.Presentations.Open(",
+            ),
+        ] {
+            let macro_pos = script
+                .find("try { $app.AutomationSecurity = 3 } catch {}")
+                .unwrap_or_else(|| panic!("{label} missing AutomationSecurity = 3 hardening"));
+            let open_pos = script
+                .find(open_needle)
+                .unwrap_or_else(|| panic!("{label} missing {open_needle}"));
+            assert!(
+                macro_pos < open_pos,
+                "{label} must disable AutomationSecurity before opening document"
+            );
+
+            let out = Command::new(&ps_exe)
+                .args([
+                    "-NoProfile",
+                    "-NonInteractive",
+                    "-Command",
+                    "$errs = $null; $tokens = $null; [void][System.Management.Automation.Language.Parser]::ParseInput($env:QC_TEST_SCRIPT, [ref]$tokens, [ref]$errs); if ($errs.Count -gt 0) { $errs | ForEach-Object { [Console]::Error.WriteLine($_.Message) }; exit 1 }",
+                ])
+                .env("QC_TEST_SCRIPT", script)
+                .creation_flags(CREATE_NO_WINDOW)
+                .output()
+                .expect("run PowerShell AST parser");
+            assert!(
+                out.status.success(),
+                "{label} failed PowerShell AST parsing: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
     }
 }

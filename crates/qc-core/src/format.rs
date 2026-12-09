@@ -384,7 +384,6 @@ impl Format {
             Self::Heic
                 | Self::Svg
                 | Self::Psd
-                | Self::Doc
                 | Self::Xls
                 | Self::Xlsx
                 | Self::Ppt
@@ -425,8 +424,8 @@ pub fn valid_targets(src: Format) -> Vec<Format> {
         | Format::Svg
         | Format::Psd => without(RASTER_TARGETS, src),
         Format::Doc => vec![Format::Pdf, Format::Docx],
-        Format::Docx
-        | Format::Xls
+        Format::Docx => vec![Format::Pdf, Format::Doc],
+        Format::Xls
         | Format::Xlsx
         | Format::Ppt
         | Format::Pptx
@@ -485,7 +484,10 @@ mod tests {
         assert!(valid_targets(Format::Pdf).contains(&Format::Txt));
         assert!(valid_targets(Format::Doc).contains(&Format::Docx));
         assert!(valid_targets(Format::Doc).contains(&Format::Pdf));
-        assert!(!valid_targets(Format::Docx).contains(&Format::Doc));
+        assert_eq!(valid_targets(Format::Docx), vec![Format::Pdf, Format::Doc]);
+        assert!(!Format::Doc.is_input_only());
+        assert!(!Format::Docx.is_input_only());
+        assert!(Format::Xls.is_input_only());
         assert!(valid_targets(Format::Mp4).contains(&Format::Gif));
         assert!(valid_targets(Format::Mp4).contains(&Format::Mp3));
 

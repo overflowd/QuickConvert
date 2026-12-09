@@ -6,6 +6,7 @@ use qc_core::i18n::LocaleCatalog;
 use qc_core::output::ConversionOutput;
 use qc_engines::CREATE_NO_WINDOW;
 use std::collections::BTreeSet;
+use std::ffi::OsStr;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -328,17 +329,42 @@ fn engine_display_name(engine: EngineId) -> &'static str {
     }
 }
 
-/// Opens Windows Explorer selecting `path` without spawning a console window.
-pub(crate) fn open_in_explorer(path: &Path) -> std::io::Result<()> {
-    let raw = path.to_string_lossy();
-    if raw.contains('"') || raw.contains('\0') {
+fn resolve_explorer_exe() -> PathBuf {
+    resolve_explorer_exe_from(std::env::var_os("SystemRoot").as_deref())
+}
+
+fn resolve_explorer_exe_from(system_root: Option<&OsStr>) -> PathBuf {
+    let root = system_root
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
+    root.join("explorer.exe")
+}
+
+fn explorer_select_arg(path: &Path) -> std::io::Result<String> {
+    let raw_input = path.to_string_lossy();
+    if raw_input.contains('"') || raw_input.contains('\0') {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
             "path contains invalid characters",
         ));
     }
-    Command::new("explorer.exe")
-        .raw_arg(format!("/select,\"{raw}\""))
+    let abs = std::path::absolute(path)?;
+    let raw_abs = abs.to_string_lossy();
+    if raw_abs.contains('"') || raw_abs.contains('\0') {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "path contains invalid characters",
+        ));
+    }
+    Ok(format!("/select,\"{raw_abs}\""))
+}
+
+/// Opens Windows Explorer selecting `path` without spawning a console window.
+pub(crate) fn open_in_explorer(path: &Path) -> std::io::Result<()> {
+    let select_arg = explorer_select_arg(path)?;
+    Command::new(resolve_explorer_exe())
+        .raw_arg(select_arg)
         .creation_flags(CREATE_NO_WINDOW)
         .spawn()
         .map(|_| ())
@@ -411,5 +437,29 @@ mod tests {
     fn open_in_explorer_rejects_quote_and_nul_injection() {
         assert!(open_in_explorer(Path::new(r#"C:\bad"path\file.png"#)).is_err());
         assert!(open_in_explorer(Path::new("C:\\bad\0path\\file.png")).is_err());
+    }
+
+    #[test]
+    fn explorer_resolution_avoids_cwd_planting_and_absolutizes_target() {
+        assert_eq!(
+            resolve_explorer_exe_from(Some(OsStr::new(r"D:\WinOS"))),
+            PathBuf::from(r"D:\WinOS\explorer.exe")
+        );
+        assert_eq!(
+            resolve_explorer_exe_from(Some(OsStr::new(""))),
+            PathBuf::from(r"C:\Windows\explorer.exe")
+        );
+        assert_eq!(
+            resolve_explorer_exe_from(None),
+            PathBuf::from(r"C:\Windows\explorer.exe")
+        );
+
+        let exe = resolve_explorer_exe();
+        assert!(exe.is_absolute());
+        assert!(exe.ends_with("explorer.exe"));
+
+        let arg = explorer_select_arg(Path::new(r"out\photo.png")).unwrap();
+        let expected_abs = std::path::absolute(Path::new(r"out\photo.png")).unwrap();
+        assert_eq!(arg, format!("/select,\"{}\"", expected_abs.to_string_lossy()));
     }
 }

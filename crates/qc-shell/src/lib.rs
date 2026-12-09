@@ -10,7 +10,9 @@ pub use notify::{
     NotificationPolicy, Notifier, ToastKind, TrayAction, TrayHandle, WindowsToastNotifier,
     APP_USER_MODEL_ID, SHORT_JOB_THRESHOLD_MS,
 };
-pub use reg_menu::{RegistryMenuManager, ShellError, PRODUCTION_ROOT_SUBKEY, VERB_NAME};
+pub use reg_menu::{
+    RegistryMenuManager, ShellError, PRODUCTION_AUMID_SUBKEY, PRODUCTION_ROOT_SUBKEY, VERB_NAME,
+};
 
 pub fn crate_name() -> &'static str {
     env!("CARGO_PKG_NAME")

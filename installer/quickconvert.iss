@@ -41,7 +41,7 @@ Source: "..\target\release\{#MyAppExeName}"; DestDir: "{app}"; Flags: ignorevers
 Source: "..\LICENSE"; DestDir: "{app}"; Flags: ignoreversion
 
 [Icons]
-Name: "{autoprograms}\{#MyAppName} Settings"; Filename: "{app}\{#MyAppExeName}"; Parameters: "settings"; WorkingDir: "{app}"; IconFilename: "{app}\{#MyAppExeName}"; Comment: "Configure QuickConvert formats, visibility modes, and engines"
+Name: "{autoprograms}\{#MyAppName} Settings"; Filename: "{app}\{#MyAppExeName}"; Parameters: "settings"; WorkingDir: "{app}"; IconFilename: "{app}\{#MyAppExeName}"; AppUserModelID: "QuickConvert.App"; Comment: "Configure QuickConvert formats, visibility modes, and engines"
 
 [Run]
 Filename: "{app}\{#MyAppExeName}"; Parameters: "register"; Flags: runhidden waituntilterminated; StatusMsg: "Registering Windows Explorer context menu..."
@@ -61,10 +61,11 @@ begin
     SettingsDir := ExpandConstant('{userappdata}\QuickConvert');
     if DirExists(EnginesDir) or DirExists(SettingsDir) then
     begin
-      if MsgBox(
+      if SuppressibleMsgBox(
         'Do you also want to delete cached conversion engines (' + EnginesDir + ') and user settings (' + SettingsDir + ')?',
         mbConfirmation,
-        MB_YESNO or MB_DEFBUTTON2
+        MB_YESNO or MB_DEFBUTTON2,
+        IDNO
       ) = IDYES then
       begin
         if DirExists(EnginesDir) then

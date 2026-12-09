@@ -132,6 +132,7 @@ struct ActiveDownload {
     fraction: f32,
     cancel: Arc<AtomicBool>,
     rx: Receiver<DownloadEvent>,
+    handle: Option<std::thread::JoinHandle<()>>,
 }
 
 struct SettingsApp {
@@ -199,7 +200,11 @@ impl SettingsApp {
 
         if !finished.is_empty() {
             for (engine_id, result) in finished {
-                self.downloads.remove(&engine_id);
+                if let Some(mut dl) = self.downloads.remove(&engine_id) {
+                    if let Some(handle) = dl.handle.take() {
+                        let _ = handle.join();
+                    }
+                }
                 match result {
                     Ok(_) => {
                         self.status_message = Some((
@@ -230,7 +235,7 @@ impl SettingsApp {
         let manager = Arc::clone(&self.engine_manager);
         let (tx, rx) = mpsc::channel();
 
-        std::thread::spawn(move || {
+        let handle = std::thread::spawn(move || {
             let res = manager
                 .ensure_installed(engine_id, &cancel_clone, &|p| {
                     let _ = tx.send(DownloadEvent::Progress(p));
@@ -247,8 +252,20 @@ impl SettingsApp {
                 fraction: 0.0,
                 cancel,
                 rx,
+                handle: Some(handle),
             },
         );
+    }
+
+    fn cancel_and_join_downloads(&mut self) {
+        for dl in self.downloads.values() {
+            dl.cancel.store(true, Ordering::Relaxed);
+        }
+        for (_, mut dl) in self.downloads.drain() {
+            if let Some(handle) = dl.handle.take() {
+                let _ = handle.join();
+            }
+        }
     }
 
     fn custom_key_for(&self, src: Format) -> Option<String> {
@@ -746,6 +763,46 @@ impl SettingsApp {
             }
         }
     }
+    fn render_bottom_actions(&mut self, ui: &mut egui::Ui) -> (egui::Rect, egui::Rect) {
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            let close_resp = ui.button(self.catalog.t("settings.close"));
+            if close_resp.clicked() {
+                ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
+            }
+            let save_resp = ui.button(self.catalog.t("settings.save_apply"));
+            if save_resp.clicked() {
+                self.save_and_apply();
+            }
+
+            if let Some((msg, is_error)) = &self.status_message {
+                let remaining_w = ui.available_width().max(0.0);
+                if remaining_w > 0.0 {
+                    let row_h = ui.spacing().interact_size.y;
+                    ui.allocate_ui_with_layout(
+                        egui::vec2(remaining_w, row_h),
+                        egui::Layout::left_to_right(egui::Align::Center),
+                        |ui| {
+                            ui.set_max_width(remaining_w);
+                            let mut text = egui::RichText::new(msg);
+                            if *is_error {
+                                text = text.color(ui.visuals().error_fg_color);
+                            }
+                            ui.add(egui::Label::new(text).truncate());
+                        },
+                    );
+                }
+            }
+
+            (close_resp.rect, save_resp.rect)
+        })
+        .inner
+    }
+}
+
+impl Drop for SettingsApp {
+    fn drop(&mut self) {
+        self.cancel_and_join_downloads();
+    }
 }
 
 impl eframe::App for SettingsApp {
@@ -754,6 +811,9 @@ impl eframe::App for SettingsApp {
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        if ui.ctx().input(|i| i.viewport().close_requested()) {
+            self.cancel_and_join_downloads();
+        }
         self.poll_downloads(ui.ctx());
 
         egui::Panel::top("settings_tabs").show(ui, |ui| {
@@ -785,24 +845,7 @@ impl eframe::App for SettingsApp {
 
         egui::Panel::bottom("settings_actions").show(ui, |ui| {
             ui.add_space(4.0);
-            ui.horizontal(|ui| {
-                if let Some((msg, is_error)) = &self.status_message {
-                    if *is_error {
-                        ui.colored_label(ui.visuals().error_fg_color, msg);
-                    } else {
-                        ui.label(msg);
-                    }
-                }
-
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.button(self.catalog.t("settings.close")).clicked() {
-                        ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
-                    }
-                    if ui.button(self.catalog.t("settings.save_apply")).clicked() {
-                        self.save_and_apply();
-                    }
-                });
-            });
+            self.render_bottom_actions(ui);
             ui.add_space(4.0);
         });
 
@@ -885,5 +928,134 @@ mod tests {
         assert_eq!(icon.width, 32);
         assert_eq!(icon.height, 32);
         assert_eq!(icon.rgba.len(), 32 * 32 * 4);
+    }
+
+    #[test]
+    fn drop_cancels_and_joins_active_download_workers() {
+        struct TempPartGuard(PathBuf);
+        impl Drop for TempPartGuard {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_file(&self.0);
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let config_path = dir.path().join("config.json");
+        let manager = Arc::new(EngineManager::new(
+            dir.path().join("engines"),
+            "http://127.0.0.1:9/unused.json".into(),
+        ));
+        let catalog = LocaleCatalog::resolve(LanguageMode::English, None);
+
+        let mut app = SettingsApp {
+            config_path,
+            config: AppConfig::default(),
+            os_locale: None,
+            catalog,
+            active_tab: SettingsTab::Engines,
+            selected_source_format: Format::Jpg,
+            engine_manager: manager,
+            engine_statuses: Vec::new(),
+            installed_office: InstalledOffice::default(),
+            downloads: HashMap::new(),
+            status_message: None,
+        };
+
+        let temp_part = dir.path().join(".dl-ffmpeg-test.tmp");
+        std::fs::write(&temp_part, b"partial").unwrap();
+
+        let cancel = Arc::new(AtomicBool::new(false));
+        let worker_cancel = Arc::clone(&cancel);
+        let worker_done = Arc::new(AtomicBool::new(false));
+        let worker_done_clone = Arc::clone(&worker_done);
+        let (tx, rx) = mpsc::channel();
+        let (started_tx, started_rx) = mpsc::channel();
+        let worker_part = temp_part.clone();
+
+        let handle = std::thread::spawn(move || {
+            let _guard = TempPartGuard(worker_part);
+            let _ = started_tx.send(());
+            while !worker_cancel.load(Ordering::Relaxed) {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            let _ = tx.send(DownloadEvent::Finished(Err("download cancelled".into())));
+            worker_done_clone.store(true, Ordering::Release);
+        });
+        started_rx.recv().unwrap();
+
+        app.downloads.insert(
+            EngineId::Ffmpeg,
+            ActiveDownload {
+                fraction: 0.25,
+                cancel: Arc::clone(&cancel),
+                rx,
+                handle: Some(handle),
+            },
+        );
+
+        drop(app);
+
+        assert!(cancel.load(Ordering::Relaxed));
+        assert!(worker_done.load(Ordering::Acquire));
+        assert!(
+            !temp_part.exists(),
+            "worker must exit and drop its temp file guard before SettingsApp::drop returns"
+        );
+    }
+
+    #[test]
+    fn bottom_actions_keep_buttons_visible_with_long_error_message() {
+        let dir = tempfile::tempdir().unwrap();
+        let manager = Arc::new(EngineManager::new(
+            dir.path().join("engines"),
+            "http://127.0.0.1:9/unused.json".into(),
+        ));
+        let mut app = SettingsApp {
+            config_path: dir.path().join("config.json"),
+            config: AppConfig::default(),
+            os_locale: None,
+            catalog: LocaleCatalog::resolve(LanguageMode::English, None),
+            active_tab: SettingsTab::Engines,
+            selected_source_format: Format::Jpg,
+            engine_manager: manager,
+            engine_statuses: Vec::new(),
+            installed_office: InstalledOffice::default(),
+            downloads: HashMap::new(),
+            status_message: Some((
+                "FFmpeg: checksum mismatch: expected 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef, got fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210".to_string(),
+                true,
+            )),
+        };
+
+        let ctx = egui::Context::default();
+        let raw_input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(560.0, 440.0),
+            )),
+            ..Default::default()
+        };
+
+        let mut rects = None;
+        let mut full_output = ctx.run_ui(raw_input, |ui| {
+            egui::Panel::bottom("settings_actions").show(ui, |ui| {
+                rects = Some(app.render_bottom_actions(ui));
+            });
+        });
+        full_output.textures_delta.clear();
+
+        let (close_rect, save_rect) = rects.expect("bottom actions must render");
+        assert!(
+            close_rect.right() <= 560.0,
+            "Close button clipped past right edge: {close_rect:?}"
+        );
+        assert!(
+            save_rect.right() <= close_rect.left(),
+            "Save & Apply must appear left of Close: save={save_rect:?}, close={close_rect:?}"
+        );
+        assert!(
+            save_rect.left() >= 0.0,
+            "Save & Apply clipped past left edge: {save_rect:?}"
+        );
     }
 }
