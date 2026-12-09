@@ -1,12 +1,18 @@
 //! Tier 1, Tier 2, and Tier 3 conversion engines for QuickConvert.
 
 pub mod archive_conv;
+pub mod cli_engines;
 pub mod data_conv;
 pub mod image_conv;
 pub mod manifest;
 pub mod office_com;
+pub mod registry;
 
 pub use archive_conv::Tier1ArchiveConverter;
+pub use cli_engines::{
+    build_ffmpeg_args, build_imagemagick_args, build_libreoffice_args, build_pdf_renderer_args,
+    finalize_pdf_rendered_pages, CliEngineConverter, CREATE_NO_WINDOW,
+};
 pub use data_conv::Tier1DataConverter;
 pub use image_conv::Tier1ImageConverter;
 pub use manifest::{
@@ -16,6 +22,7 @@ pub use manifest::{
 pub use office_com::{
     InstalledOffice, OfficeApp, OfficeCommandSpec, OfficeDetector, Tier2OfficeConverter,
 };
+pub use registry::{EngineRouter, RouterEvent};
 
 pub fn crate_name() -> &'static str {
     env!("CARGO_PKG_NAME")
