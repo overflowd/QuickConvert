@@ -14,7 +14,7 @@ use zip::ZipArchive;
 
 /// Default remote manifest URL hosted in the QuickConvert GitHub repository.
 pub const DEFAULT_MANIFEST_URL: &str =
-    "https://raw.githubusercontent.com/overflowd/FileConverterContextMenu/main/engines.json";
+    "https://raw.githubusercontent.com/overflowd/QuickConvert/main/engines.json";
 
 const EMBEDDED_MANIFEST_JSON: &str = include_str!("../../../engines.json");
 const MANIFEST_TIMEOUT: Duration = Duration::from_secs(5);
