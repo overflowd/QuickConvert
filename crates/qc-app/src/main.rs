@@ -272,22 +272,25 @@ fn run_headless_batch(
     };
 
     let results = if tray.is_active() {
-        let done = AtomicBool::new(false);
-        std::thread::scope(|scope| {
-            let handle = scope.spawn(|| {
-                let out = execute();
-                done.store(true, Ordering::Release);
-                out
-            });
-            while !done.load(Ordering::Acquire) {
-                pump_win32_messages();
-                poll_tray_actions(&tray, &cancel);
-                let done_count = completed.load(Ordering::Relaxed);
-                tray.set_tooltip(&format!("QuickConvert ({done_count}/{total})"));
-                std::thread::sleep(Duration::from_millis(25));
+        match run_with_pump(execute, || {
+            pump_win32_messages();
+            poll_tray_actions(&tray, &cancel);
+            let done_count = completed.load(Ordering::Relaxed);
+            tray.set_tooltip(&format!("QuickConvert ({done_count}/{total})"));
+        }) {
+            Ok(results) => results,
+            Err(()) => {
+                let elapsed_ms = started.elapsed().as_millis() as u64;
+                policy.notify(
+                    &notifier,
+                    "QuickConvert",
+                    &catalog.t("notify.failed"),
+                    ToastKind::Error,
+                    elapsed_ms,
+                );
+                return ExitCode::FAILURE;
             }
-            handle.join().unwrap_or_default()
-        })
+        }
     } else {
         execute()
     };
@@ -335,6 +338,32 @@ fn run_headless_batch(
     } else {
         ExitCode::FAILURE
     }
+}
+
+struct DoneGuard<'a>(&'a AtomicBool);
+
+impl Drop for DoneGuard<'_> {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Release);
+    }
+}
+
+fn run_with_pump<T: Send>(
+    work: impl FnOnce() -> T + Send,
+    mut on_tick: impl FnMut(),
+) -> Result<T, ()> {
+    let done = AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        let handle = scope.spawn(|| {
+            let _guard = DoneGuard(&done);
+            work()
+        });
+        while !done.load(Ordering::Acquire) {
+            on_tick();
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        handle.join().map_err(|_| ())
+    })
 }
 
 fn pump_win32_messages() {
@@ -431,5 +460,25 @@ mod tests {
         assert!(out_yaml.is_file());
         let text = std::fs::read_to_string(out_yaml).unwrap();
         assert!(text.contains("QuickConvert"));
+    }
+
+    #[test]
+    fn done_guard_and_pump_exit_cleanly_when_worker_panics() {
+        let done = AtomicBool::new(false);
+        let unwind = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = DoneGuard(&done);
+            panic!("simulated parser panic");
+        }));
+        assert!(unwind.is_err());
+        assert!(
+            done.load(Ordering::Acquire),
+            "DoneGuard must set flag even when worker unwinds"
+        );
+
+        let result: Result<(), ()> = run_with_pump(
+            || -> () { panic!("simulated scoped worker panic") },
+            || {},
+        );
+        assert_eq!(result, Err(()));
     }
 }
