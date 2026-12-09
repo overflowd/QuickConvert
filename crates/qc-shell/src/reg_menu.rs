@@ -1,0 +1,324 @@
+//! `HKCU` classic Windows Explorer cascading context menu registration and
+//! manifest-tracked cleanup.
+
+use qc_core::config::AppConfig;
+use qc_core::format::{registry_input_extensions, Format, MAX_SUBMENU_ITEMS};
+use qc_core::i18n::LocaleCatalog;
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
+use std::io::{ErrorKind, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use winreg::enums::HKEY_CURRENT_USER;
+use winreg::RegKey;
+
+/// Registry verb name created under `.<ext>\shell\`.
+pub const VERB_NAME: &str = "QuickConvert";
+
+/// Production per-user registry root for Windows Explorer file-association verbs.
+pub const PRODUCTION_ROOT_SUBKEY: &str = r"Software\Classes\SystemFileAssociations";
+
+/// `CommandFlags` value (`ECF_SEPARATORBEFORE`) that draws a separator above the item.
+const COMMAND_FLAG_SEPARATOR_BEFORE: u32 = 0x20;
+
+static MANIFEST_SAVE_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// Errors returned during context menu registration or cleanup.
+#[derive(Debug, thiserror::Error)]
+pub enum ShellError {
+    #[error("I/O error: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("Windows Registry error: {0}")]
+    Registry(String),
+    #[error("Invalid executable path: {0}")]
+    InvalidPath(String),
+}
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+struct TrackingManifest {
+    extensions: Vec<String>,
+}
+
+/// Manages `HKCU` cascading context menu registration and drift-free unregistration.
+#[derive(Debug, Clone)]
+pub struct RegistryMenuManager {
+    root_subkey: String,
+    tracking_file: PathBuf,
+}
+
+impl RegistryMenuManager {
+    /// Creates a manager targeting the production `HKCU\Software\Classes\SystemFileAssociations` root.
+    pub fn production(tracking_file: PathBuf) -> Self {
+        Self {
+            root_subkey: PRODUCTION_ROOT_SUBKEY.to_string(),
+            tracking_file,
+        }
+    }
+
+    /// Returns the default per-user manifest path `%AppData%\QuickConvert\registered_exts.json`.
+    pub fn default_tracking_file() -> PathBuf {
+        let base = std::env::var_os("APPDATA")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .or_else(|| {
+                std::env::var_os("USERPROFILE")
+                    .filter(|v| !v.is_empty())
+                    .map(|p| PathBuf::from(p).join("AppData").join("Roaming"))
+            })
+            .unwrap_or_else(|| PathBuf::from("."));
+        base.join("QuickConvert").join("registered_exts.json")
+    }
+
+    /// Creates a manager targeting a custom `HKCU` root subkey (used by isolated tests).
+    pub fn with_custom_root(root_subkey: String, tracking_file: PathBuf) -> Self {
+        let trimmed = root_subkey.trim_matches('\\').to_string();
+        Self {
+            root_subkey: trimmed,
+            tracking_file,
+        }
+    }
+
+    /// Registers cascading `QuickConvert` verbs for all currently enabled extensions and
+    /// deletes any previously tracked verbs that are no longer active.
+    pub fn register(
+        &self,
+        exe_path: &Path,
+        config: &AppConfig,
+        catalog: &LocaleCatalog,
+    ) -> Result<usize, ShellError> {
+        let exe_str = validate_exe_path(exe_path)?;
+        let prev_tracked = load_tracked_extensions(&self.tracking_file);
+
+        let max_targets =
+            MAX_SUBMENU_ITEMS.saturating_sub(usize::from(config.show_settings_in_menu));
+        let mut active_entries: Vec<(String, Vec<Format>)> = Vec::new();
+        let mut active_set: BTreeSet<String> = BTreeSet::new();
+
+        for ext in registry_input_extensions() {
+            let Some(fmt) = Format::from_extension(ext) else {
+                continue;
+            };
+            if !config.enabled_categories.contains(&fmt.category()) {
+                continue;
+            }
+            let mut targets = config.effective_menu_targets(fmt);
+            targets.truncate(max_targets);
+            if targets.is_empty() {
+                continue;
+            }
+            let normalized = normalize_ext(ext);
+            if active_set.insert(normalized.clone()) {
+                active_entries.push((normalized, targets));
+            }
+        }
+
+        let hkcu = RegKey::predef(HKEY_CURRENT_USER);
+
+        // Remove stale verb keys for any previously tracked or known extension now disabled.
+        let mut candidates = prev_tracked;
+        for ext in registry_input_extensions() {
+            candidates.insert(normalize_ext(ext));
+        }
+        for ext in candidates {
+            if !active_set.contains(&ext) {
+                delete_verb_key(&hkcu, &self.root_subkey, &ext)?;
+            }
+        }
+
+        // Write active extension menus, clearing any prior submenu children first.
+        let convert_to_label = catalog.t("menu.convert_to");
+        let settings_label = catalog.t("menu.settings");
+        let icon_value = format!("\"{exe_str}\",0");
+        let settings_cmd = format!("\"{exe_str}\" settings");
+
+        for (ext, targets) in &active_entries {
+            let verb_path = verb_subkey_path(&self.root_subkey, ext);
+            let submenu_root_path = format!(r"{verb_path}\shell");
+
+            delete_subkey_tree_if_exists(&hkcu, &submenu_root_path)?;
+
+            let (verb_key, _) = create_reg_key(&hkcu, &verb_path)?;
+            set_reg_value(&verb_key, "MUIVerb", &convert_to_label, &verb_path)?;
+            set_reg_value(&verb_key, "SubCommands", &"", &verb_path)?;
+            set_reg_value(&verb_key, "Icon", &icon_value, &verb_path)?;
+
+            for (idx, target) in targets.iter().enumerate() {
+                let slug = target.extension().replace('.', "_");
+                let item_name = format!("{:02}_{slug}", idx + 1);
+                let item_path = format!(r"{submenu_root_path}\{item_name}");
+                let cmd_path = format!(r"{item_path}\command");
+                let cmd_value = format!(
+                    "\"{exe_str}\" convert --to {} \"%1\"",
+                    target.extension()
+                );
+
+                let (item_key, _) = create_reg_key(&hkcu, &item_path)?;
+                set_reg_value(&item_key, "MUIVerb", &target.display_label(), &item_path)?;
+
+                let (cmd_key, _) = create_reg_key(&hkcu, &cmd_path)?;
+                set_reg_value(&cmd_key, "", &cmd_value, &cmd_path)?;
+            }
+
+            if config.show_settings_in_menu {
+                let settings_path = format!(r"{submenu_root_path}\99_settings");
+                let settings_cmd_path = format!(r"{settings_path}\command");
+
+                let (settings_key, _) = create_reg_key(&hkcu, &settings_path)?;
+                set_reg_value(&settings_key, "MUIVerb", &settings_label, &settings_path)?;
+                set_reg_value(
+                    &settings_key,
+                    "CommandFlags",
+                    &COMMAND_FLAG_SEPARATOR_BEFORE,
+                    &settings_path,
+                )?;
+
+                let (cmd_key, _) = create_reg_key(&hkcu, &settings_cmd_path)?;
+                set_reg_value(&cmd_key, "", &settings_cmd, &settings_cmd_path)?;
+            }
+        }
+
+        save_tracked_extensions(&self.tracking_file, &active_set)?;
+        Ok(active_entries.len())
+    }
+
+    /// Removes all tracked and known `QuickConvert` verb keys under this root and deletes
+    /// the tracking manifest, leaving sibling third-party shell verbs untouched.
+    pub fn unregister(&self) -> Result<usize, ShellError> {
+        let mut candidates = load_tracked_extensions(&self.tracking_file);
+        for ext in registry_input_extensions() {
+            candidates.insert(normalize_ext(ext));
+        }
+
+        let hkcu = RegKey::predef(HKEY_CURRENT_USER);
+        let mut removed = 0usize;
+        for ext in candidates {
+            if delete_verb_key(&hkcu, &self.root_subkey, &ext)? {
+                removed += 1;
+            }
+        }
+
+        match std::fs::remove_file(&self.tracking_file) {
+            Ok(()) => {}
+            Err(err) if err.kind() == ErrorKind::NotFound => {}
+            Err(err) => return Err(ShellError::Io(err)),
+        }
+
+        Ok(removed)
+    }
+}
+
+fn validate_exe_path(exe_path: &Path) -> Result<&str, ShellError> {
+    if exe_path.as_os_str().is_empty() {
+        return Err(ShellError::InvalidPath(
+            "executable path must not be empty".to_string(),
+        ));
+    }
+    let exe_str = exe_path.to_str().ok_or_else(|| {
+        ShellError::InvalidPath("executable path contains non-UTF-8 characters".to_string())
+    })?;
+    if exe_str.trim().is_empty() || exe_str.contains('\0') || exe_str.contains('"') {
+        return Err(ShellError::InvalidPath(format!(
+            "executable path contains invalid characters: '{exe_str}'"
+        )));
+    }
+    Ok(exe_str)
+}
+
+fn normalize_ext(ext: &str) -> String {
+    ext.trim().trim_start_matches('.').to_ascii_lowercase()
+}
+
+fn verb_subkey_path(root_subkey: &str, ext: &str) -> String {
+    if root_subkey.is_empty() {
+        format!(r".{ext}\shell\{VERB_NAME}")
+    } else {
+        format!(r"{root_subkey}\.{ext}\shell\{VERB_NAME}")
+    }
+}
+
+fn create_reg_key(
+    hkcu: &RegKey,
+    path: &str,
+) -> Result<(RegKey, winreg::enums::RegDisposition), ShellError> {
+    hkcu.create_subkey(path)
+        .map_err(|e| ShellError::Registry(format!("failed to create registry key '{path}': {e}")))
+}
+
+fn set_reg_value<T: winreg::types::ToRegValue>(
+    key: &RegKey,
+    name: &str,
+    value: &T,
+    key_path: &str,
+) -> Result<(), ShellError> {
+    key.set_value(name, value).map_err(|e| {
+        let label = if name.is_empty() { "(Default)" } else { name };
+        ShellError::Registry(format!(
+            "failed to set registry value '{label}' on '{key_path}': {e}"
+        ))
+    })
+}
+
+fn delete_verb_key(hkcu: &RegKey, root_subkey: &str, ext: &str) -> Result<bool, ShellError> {
+    let verb_path = verb_subkey_path(root_subkey, ext);
+    delete_subkey_tree_if_exists(hkcu, &verb_path)
+}
+
+fn delete_subkey_tree_if_exists(hkcu: &RegKey, path: &str) -> Result<bool, ShellError> {
+    match hkcu.delete_subkey_all(path) {
+        Ok(()) => Ok(true),
+        Err(err) if err.kind() == ErrorKind::NotFound => Ok(false),
+        Err(err) => Err(ShellError::Registry(format!(
+            "failed to delete registry key '{path}': {err}"
+        ))),
+    }
+}
+
+fn load_tracked_extensions(path: &Path) -> BTreeSet<String> {
+    let Ok(raw) = std::fs::read_to_string(path) else {
+        return BTreeSet::new();
+    };
+    let Ok(manifest) = serde_json::from_str::<TrackingManifest>(&raw) else {
+        return BTreeSet::new();
+    };
+    manifest
+        .extensions
+        .into_iter()
+        .map(|ext| normalize_ext(&ext))
+        .filter(|ext| !ext.is_empty())
+        .collect()
+}
+
+fn save_tracked_extensions(path: &Path, extensions: &BTreeSet<String>) -> Result<(), ShellError> {
+    let parent = match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    std::fs::create_dir_all(parent)?;
+
+    let manifest = TrackingManifest {
+        extensions: extensions.iter().cloned().collect(),
+    };
+    let json = serde_json::to_string_pretty(&manifest)
+        .map_err(|e| std::io::Error::new(ErrorKind::InvalidData, e))?;
+
+    let pid = std::process::id();
+    let seq = MANIFEST_SAVE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let temp_path = parent.join(format!(".registered_exts-{pid}-{seq}.tmp"));
+
+    let write_result = (|| -> std::io::Result<()> {
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temp_path)?;
+        file.write_all(json.as_bytes())?;
+        file.sync_all()?;
+        drop(file);
+        std::fs::rename(&temp_path, path)
+    })();
+
+    if write_result.is_err() {
+        let _ = std::fs::remove_file(&temp_path);
+    }
+    write_result?;
+    Ok(())
+}

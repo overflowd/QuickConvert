@@ -1936,6 +1936,11 @@ name = "qc-shell"
 version = "0.1.0"
 dependencies = [
  "qc-core",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror",
+ "winreg",
 ]
 
 [[package]]
