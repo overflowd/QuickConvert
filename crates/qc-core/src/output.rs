@@ -38,9 +38,10 @@ impl AtomicOutputFile {
                 format!(".qc-tmp-{pid}-{seq}.{clean_ext}")
             };
             let candidate = parent_dir.join(name);
-            if matches!(std::fs::symlink_metadata(&candidate), Err(e) if e.kind() == io::ErrorKind::NotFound)
-            {
-                break candidate;
+            match std::fs::symlink_metadata(&candidate) {
+                Ok(_) => continue,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => break candidate,
+                Err(e) => return Err(e),
             }
         };
 
@@ -302,5 +303,15 @@ mod tests {
 
         let unwritten = AtomicOutputFile::new_near(&src, "webp").unwrap();
         assert!(unwritten.commit().is_err());
+    }
+
+    #[test]
+    fn atomic_file_new_near_propagates_invalid_target_ext_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("photo.jpg");
+        std::fs::write(&src, b"orig").unwrap();
+
+        let err = AtomicOutputFile::new_near(&src, "png?").err().unwrap();
+        assert_ne!(err.kind(), io::ErrorKind::NotFound);
     }
 }
