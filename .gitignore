@@ -1,4 +1,5 @@
 .superpowers/
+/docs/
 /target
 *.tmp
 installer/Output/
