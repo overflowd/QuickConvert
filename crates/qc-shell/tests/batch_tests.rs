@@ -426,3 +426,42 @@ fn separate_target_formats_aggregate_independently_and_deduplicate_paths() {
     );
     assert_eq!(webp_paths.len(), 2, "webp paths: {webp_paths:?}");
 }
+
+#[test]
+fn coordinator_preserves_delegated_paths_when_later_client_aborts_mid_handshake() {
+    let cfg = unique_test_pipe_cfg(150, 500);
+    let path1 = PathBuf::from(r"C:\AbortTest\first.jpg");
+    let path2 = PathBuf::from(r"C:\AbortTest\second.jpg");
+    let path3 = PathBuf::from(r"C:\AbortTest\third.jpg");
+
+    let cfg1 = cfg.clone();
+    let p1 = path1.clone();
+    let h1 = std::thread::spawn(move || aggregate_invocation("png", p1, &cfg1).unwrap());
+
+    std::thread::sleep(Duration::from_millis(15));
+    let r2 = aggregate_invocation("png", path2.clone(), &cfg).unwrap();
+    assert_eq!(r2, BatchRole::DelegatedToCoordinator);
+
+    // Simulate an aborted client opening the pipe and closing without sending any payload.
+    let pipe_path = format!(r"\\.\pipe\{}-png", cfg.pipe_prefix);
+    if let Ok(aborted_client) = std::fs::OpenOptions::new().write(true).open(&pipe_path) {
+        drop(aborted_client);
+    }
+
+    std::thread::sleep(Duration::from_millis(15));
+    let r3 = aggregate_invocation("png", path3.clone(), &cfg).unwrap();
+
+    let mut all_paths = BTreeSet::new();
+    if let BatchRole::Coordinator(paths) = h1.join().unwrap() {
+        all_paths.extend(paths);
+    }
+    if let BatchRole::Coordinator(paths) = r3 {
+        all_paths.extend(paths);
+    }
+
+    let expected: BTreeSet<PathBuf> = [path1, path2, path3].into_iter().collect();
+    assert_eq!(
+        all_paths, expected,
+        "coordinator must never drop previously delegated paths on mid-batch client abort"
+    );
+}

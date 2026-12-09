@@ -5,6 +5,7 @@
 //! Named Pipe (`\\.\pipe\<prefix>-<ext>`), then executed in bounded parallelism.
 
 use qc_core::converter::{ConversionError, EngineId};
+use std::cell::UnsafeCell;
 use std::collections::HashSet;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -34,7 +35,7 @@ const ELECTION_MUTEX_TIMEOUT_MS: u32 = 5_000;
 const PIPE_BUFFER_SIZE_BYTES: u32 = 65_536;
 const MAX_PATH_PAYLOAD_BYTES: usize = 256 * 1024;
 const CLIENT_READ_TIMEOUT_MS: u64 = 500;
-const CLIENT_EOF_DRAIN_TIMEOUT_MS: u64 = 100;
+const CLIENT_EOF_DRAIN_TIMEOUT_MS: u64 = 500;
 const MAX_ELECTION_ROUNDS: usize = 8;
 
 /// Role assigned to an invocation after Named Pipe coordinator election.
@@ -127,23 +128,56 @@ impl Drop for OwnedMutexLock<'_> {
     }
 }
 
+/// Heap-pinned `OVERLAPPED` allocation accessed only via raw pointers while
+/// kernel overlapped I/O may be in flight.
+struct RawOverlapped {
+    cell: *mut UnsafeCell<OVERLAPPED>,
+}
+
+impl RawOverlapped {
+    fn new(event: HANDLE) -> Self {
+        // SAFETY: `OVERLAPPED` is a POD Win32 struct where all-zero is valid initialization.
+        let mut ov: OVERLAPPED = unsafe { std::mem::zeroed() };
+        ov.hEvent = event;
+        Self {
+            cell: Box::into_raw(Box::new(UnsafeCell::new(ov))),
+        }
+    }
+
+    fn as_mut_ptr(&self) -> *mut OVERLAPPED {
+        UnsafeCell::raw_get(self.cell)
+    }
+}
+
+impl Drop for RawOverlapped {
+    fn drop(&mut self) {
+        // SAFETY: `self.cell` was created via `Box::into_raw(Box::new(UnsafeCell::new(...)))`
+        // and is only dropped after synchronous completion or `GetOverlappedResult(..., TRUE)`.
+        unsafe {
+            drop(Box::from_raw(self.cell));
+        }
+    }
+}
+
 /// RAII guard for a pending overlapped Win32 I/O operation.
 ///
-/// Guarantees that if the operation is dropped before completion (early return or unwind),
-/// `CancelIoEx` + `GetOverlappedResult(..., TRUE)` complete before `OVERLAPPED` or any
-/// caller-owned buffer is freed.
-struct ArmedOverlapped {
-    pipe: HANDLE,
-    ov: Box<OVERLAPPED>,
+/// Ties the operation lifetime to `pipe: &'a OwnedHandle` and guarantees that if dropped
+/// before completion (early return or unwind), `CancelIoEx` + `GetOverlappedResult(..., TRUE)`
+/// finish kernel detachment before `RawOverlapped` or caller-owned buffers are freed.
+struct ArmedOverlapped<'a> {
+    pipe: &'a OwnedHandle,
+    ov: RawOverlapped,
     active: bool,
 }
 
-impl ArmedOverlapped {
+impl ArmedOverlapped<'_> {
     fn finish(mut self) -> io::Result<u32> {
         let mut transferred = 0u32;
-        // SAFETY: `self.pipe` and `self.ov` remain valid until `self` is dropped, and the
-        // operation's event has already been signaled.
-        let ok = unsafe { GetOverlappedResult(self.pipe, &*self.ov, &mut transferred, FALSE) };
+        // SAFETY: `self.pipe.0` is an open overlapped handle bound to `'a`; waiting with `TRUE`
+        // ensures kernel detachment completes before `self.ov` is dropped.
+        let ok = unsafe {
+            GetOverlappedResult(self.pipe.0, self.ov.as_mut_ptr(), &mut transferred, TRUE)
+        };
         self.active = false;
         if ok != 0 {
             Ok(transferred)
@@ -153,14 +187,15 @@ impl ArmedOverlapped {
     }
 
     fn cancel_and_collect(mut self) -> io::Result<Option<u32>> {
-        // SAFETY: `self.pipe` is an open overlapped pipe handle and `self.ov` is heap-pinned.
+        let ov_ptr = self.ov.as_mut_ptr();
+        // SAFETY: `self.pipe.0` is an open overlapped pipe handle and `ov_ptr` is heap-pinned.
         unsafe {
-            CancelIoEx(self.pipe, &*self.ov);
+            CancelIoEx(self.pipe.0, ov_ptr);
         }
         let mut transferred = 0u32;
-        // SAFETY: Wait synchronously (`TRUE`) so the kernel finishes touching `self.ov` and any
-        // associated I/O buffer before returning.
-        let ok = unsafe { GetOverlappedResult(self.pipe, &*self.ov, &mut transferred, TRUE) };
+        // SAFETY: Wait synchronously (`TRUE`) so the kernel finishes touching `ov_ptr` and any
+        // associated I/O buffer before `self.ov` is dropped.
+        let ok = unsafe { GetOverlappedResult(self.pipe.0, ov_ptr, &mut transferred, TRUE) };
         self.active = false;
         if ok != 0 {
             return Ok(Some(transferred));
@@ -173,23 +208,24 @@ impl ArmedOverlapped {
     }
 }
 
-impl Drop for ArmedOverlapped {
+impl Drop for ArmedOverlapped<'_> {
     fn drop(&mut self) {
         if self.active {
-            // SAFETY: Ensure kernel cancels and detaches from `self.ov` before `Box<OVERLAPPED>` frees.
+            let ov_ptr = self.ov.as_mut_ptr();
+            // SAFETY: Ensure kernel cancels and detaches from `ov_ptr` before `RawOverlapped` drops.
             unsafe {
-                CancelIoEx(self.pipe, &*self.ov);
+                CancelIoEx(self.pipe.0, ov_ptr);
                 let mut transferred = 0u32;
-                GetOverlappedResult(self.pipe, &*self.ov, &mut transferred, TRUE);
+                GetOverlappedResult(self.pipe.0, ov_ptr, &mut transferred, TRUE);
             }
             self.active = false;
         }
     }
 }
 
-enum ConnectState {
+enum ConnectState<'a> {
     ConnectedNow,
-    Pending(ArmedOverlapped),
+    Pending(ArmedOverlapped<'a>),
 }
 
 enum ClientSendOutcome {
@@ -356,22 +392,24 @@ fn run_coordinator(
                     (last_activity + Duration::from_millis(cfg.debounce_ms)).min(max_deadline);
                 let now = Instant::now();
                 if now >= effective_deadline {
-                    armed.cancel_and_collect()?.is_some()
+                    match armed.cancel_and_collect() {
+                        Ok(opt) => opt.is_some(),
+                        Err(_) => break,
+                    }
                 } else {
-                    let wait_ms = duration_to_wait_ms(effective_deadline.saturating_duration_since(now));
+                    let wait_ms =
+                        duration_to_wait_ms(effective_deadline.saturating_duration_since(now));
                     // SAFETY: `event.0` is an owned manual-reset event handle.
                     match unsafe { WaitForSingleObject(event.0, wait_ms) } {
-                        WAIT_OBJECT_0 => {
-                            let _ = armed.finish()?;
-                            true
-                        }
-                        WAIT_TIMEOUT => armed.cancel_and_collect()?.is_some(),
-                        WAIT_FAILED => return Err(io::Error::last_os_error()),
-                        other => {
-                            return Err(io::Error::other(format!(
-                                "unexpected WaitForSingleObject status: {other}"
-                            )))
-                        }
+                        WAIT_OBJECT_0 => match armed.finish() {
+                            Ok(_) => true,
+                            Err(_) => break,
+                        },
+                        WAIT_TIMEOUT => match armed.cancel_and_collect() {
+                            Ok(opt) => opt.is_some(),
+                            Err(_) => break,
+                        },
+                        _ => break,
                     }
                 }
             }
@@ -402,37 +440,57 @@ fn run_coordinator(
             break;
         }
 
-        next_conn = start_connect(&pipe, &event)?;
+        // Once `election_lock` has dropped, earlier clients may already have delegated and exited;
+        // never abort `run_coordinator` with `Err` and drop `collected`.
+        next_conn = match start_connect(&pipe, &event) {
+            Ok(conn) => conn,
+            Err(_) => break,
+        };
     }
 
     Ok(BatchRole::Coordinator(collected))
 }
 
-fn start_connect(pipe: &OwnedHandle, event: &OwnedHandle) -> io::Result<ConnectState> {
-    // SAFETY: `event.0` is a valid manual-reset event handle.
-    unsafe {
-        ResetEvent(event.0);
-    }
-    // SAFETY: `OVERLAPPED` is a POD Win32 struct where all-zero is valid initialization.
-    let mut ov = Box::new(unsafe { std::mem::zeroed::<OVERLAPPED>() });
-    ov.hEvent = event.0;
+fn start_connect<'a>(pipe: &'a OwnedHandle, event: &OwnedHandle) -> io::Result<ConnectState<'a>> {
+    for attempt in 0..2 {
+        // SAFETY: `event.0` is a valid manual-reset event handle.
+        unsafe {
+            ResetEvent(event.0);
+        }
+        let ov = RawOverlapped::new(event.0);
+        let ov_ptr = ov.as_mut_ptr();
 
-    // SAFETY: `pipe.0` is an overlapped server pipe handle and `ov` stays heap-pinned.
-    let ok = unsafe { ConnectNamedPipe(pipe.0, &mut *ov) };
-    if ok != 0 {
-        return Ok(ConnectState::ConnectedNow);
+        // SAFETY: `pipe.0` is an overlapped server pipe handle and `ov_ptr` points to a
+        // heap-pinned `UnsafeCell<OVERLAPPED>` that is never moved while armed.
+        let ok = unsafe { ConnectNamedPipe(pipe.0, ov_ptr) };
+        if ok != 0 {
+            return Ok(ConnectState::ConnectedNow);
+        }
+
+        let err = unsafe { GetLastError() };
+        match err {
+            ERROR_PIPE_CONNECTED => return Ok(ConnectState::ConnectedNow),
+            ERROR_IO_PENDING => {
+                return Ok(ConnectState::Pending(ArmedOverlapped {
+                    pipe,
+                    ov,
+                    active: true,
+                }));
+            }
+            ERROR_NO_DATA if attempt == 0 => {
+                // Client closed immediately between DisconnectNamedPipe and ConnectNamedPipe;
+                // reset the pipe instance and re-arm once.
+                // SAFETY: `pipe.0` is an owned server pipe handle.
+                unsafe {
+                    DisconnectNamedPipe(pipe.0);
+                }
+                continue;
+            }
+            _ => return Err(io::Error::from_raw_os_error(err as i32)),
+        }
     }
 
-    let err = unsafe { GetLastError() };
-    match err {
-        ERROR_PIPE_CONNECTED => Ok(ConnectState::ConnectedNow),
-        ERROR_IO_PENDING => Ok(ConnectState::Pending(ArmedOverlapped {
-            pipe: pipe.0,
-            ov,
-            active: true,
-        })),
-        _ => Err(io::Error::from_raw_os_error(err as i32)),
-    }
+    Err(io::Error::from_raw_os_error(ERROR_NO_DATA as i32))
 }
 
 fn read_client_message(pipe: &OwnedHandle, event: &OwnedHandle) -> io::Result<Option<PathBuf>> {
@@ -480,33 +538,37 @@ fn read_exact_overlapped(
         unsafe {
             ResetEvent(event.0);
         }
-        // SAFETY: `OVERLAPPED` is POD and zero-initialized before setting `hEvent`.
-        let mut ov = Box::new(unsafe { std::mem::zeroed::<OVERLAPPED>() });
-        ov.hEvent = event.0;
+        let ov = RawOverlapped::new(event.0);
+        let ov_ptr = ov.as_mut_ptr();
 
         let chunk = &mut buf[offset..];
-        let mut bytes_read = 0u32;
-        // SAFETY: `pipe.0` is an overlapped pipe handle; `chunk` and `ov` stay alive until
-        // either synchronous completion or `ArmedOverlapped` finish/cancel completes.
+        // SAFETY: `pipe.0` is an overlapped pipe handle; `chunk` and `ov_ptr` stay alive until
+        // either synchronous `GetOverlappedResult(..., TRUE)` or `ArmedOverlapped` completes.
         let ok = unsafe {
             ReadFile(
                 pipe.0,
                 chunk.as_mut_ptr(),
                 chunk.len() as u32,
-                &mut bytes_read,
-                &mut *ov,
+                std::ptr::null_mut(),
+                ov_ptr,
             )
         };
 
         if ok != 0 {
             let mut transferred = 0u32;
-            // SAFETY: Sync completion already happened; query transferred count safely.
-            let got = unsafe { GetOverlappedResult(pipe.0, &*ov, &mut transferred, FALSE) };
-            let n = if got != 0 { transferred } else { bytes_read };
-            if n == 0 {
+            // SAFETY: Synchronous completion happened; `TRUE` completes kernel detachment.
+            let got = unsafe { GetOverlappedResult(pipe.0, ov_ptr, &mut transferred, TRUE) };
+            if got == 0 {
+                let err = io::Error::last_os_error();
+                if is_pipe_eof_error(&err) {
+                    return eof_or_unexpected(offset, Some(err));
+                }
+                return Err(err);
+            }
+            if transferred == 0 {
                 return eof_or_unexpected(offset, None);
             }
-            offset += n as usize;
+            offset += transferred as usize;
             continue;
         }
 
@@ -514,7 +576,7 @@ fn read_exact_overlapped(
         match err {
             ERROR_IO_PENDING => {
                 let armed = ArmedOverlapped {
-                    pipe: pipe.0,
+                    pipe,
                     ov,
                     active: true,
                 };
@@ -652,6 +714,9 @@ fn write_and_flush_client(client_pipe: &OwnedHandle, payload: &[u8]) -> io::Resu
     }
 
     // SAFETY: `client_pipe.0` is an open client pipe handle; blocks until coordinator reads payload.
+    // Once the full payload was written by `WriteFile`, pipe-closed errors on flush mean the
+    // coordinator already read/disconnected (e.g., client preempted past drain timeout), so do not
+    // re-elect and duplicate conversion.
     let flush_ok = unsafe { FlushFileBuffers(client_pipe.0) };
     if flush_ok == 0 {
         let err = unsafe { GetLastError() };
@@ -659,7 +724,7 @@ fn write_and_flush_client(client_pipe: &OwnedHandle, payload: &[u8]) -> io::Resu
             err,
             ERROR_BROKEN_PIPE | ERROR_NO_DATA | ERROR_PIPE_NOT_CONNECTED
         ) {
-            return Ok(ClientSendOutcome::PipeClosedRetryElection);
+            return Ok(ClientSendOutcome::Delivered);
         }
         return Err(io::Error::from_raw_os_error(err as i32));
     }
@@ -815,5 +880,78 @@ mod tests {
         assert_eq!(res.len(), 2);
         assert_eq!(res[0].1.as_ref().unwrap(), &items[0]);
         assert_eq!(res[1].1.as_ref().unwrap(), &items[1]);
+    }
+
+    #[test]
+    fn write_and_flush_client_treats_post_write_disconnect_as_delivered() {
+        let pipe_name = format!(
+            r"\\.\pipe\QuickConvert-post-write-disconnect-{}",
+            std::process::id()
+        );
+        let pipe_name_w = to_wide_nul(&pipe_name);
+        let server_pipe = OwnedHandle::from_file_handle(unsafe {
+            CreateNamedPipeW(
+                pipe_name_w.as_ptr(),
+                PIPE_ACCESS_INBOUND | FILE_FLAG_FIRST_PIPE_INSTANCE | FILE_FLAG_OVERLAPPED,
+                PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT,
+                1,
+                0,
+                PIPE_BUFFER_SIZE_BYTES,
+                0,
+                std::ptr::null(),
+            )
+        })
+        .expect("create server pipe");
+        let event = OwnedHandle::from_nullable(unsafe {
+            CreateEventW(std::ptr::null(), TRUE, FALSE, std::ptr::null())
+        })
+        .expect("create event");
+
+        let client_handle = {
+            let conn = start_connect(&server_pipe, &event).expect("arm connect");
+            let client_name_w = pipe_name_w.clone();
+            let handle = std::thread::spawn(move || {
+                let h = OwnedHandle::from_file_handle(unsafe {
+                    CreateFileW(
+                        client_name_w.as_ptr(),
+                        GENERIC_WRITE,
+                        FILE_SHARE_NONE,
+                        std::ptr::null(),
+                        OPEN_EXISTING,
+                        0,
+                        std::ptr::null_mut(),
+                    )
+                })
+                .expect("client open pipe");
+                let payload = encode_path_payload(Path::new(r"C:\test\photo.jpg")).unwrap();
+                write_and_flush_client(&h, &payload).expect("write_and_flush_client")
+            });
+
+            match conn {
+                ConnectState::ConnectedNow => {}
+                ConnectState::Pending(armed) => {
+                    assert_eq!(unsafe { WaitForSingleObject(event.0, 2000) }, WAIT_OBJECT_0);
+                    armed.finish().expect("finish connect");
+                }
+            }
+            handle
+        };
+
+        // Read payload and immediately disconnect WITHOUT waiting for EOF, simulating a client
+        // preempted between WriteFile and FlushFileBuffers past CLIENT_EOF_DRAIN_TIMEOUT_MS.
+        let path = read_client_message(&server_pipe, &event)
+            .expect("read message")
+            .expect("some path");
+        assert_eq!(path, PathBuf::from(r"C:\test\photo.jpg"));
+        unsafe {
+            DisconnectNamedPipe(server_pipe.0);
+        }
+        drop(server_pipe);
+
+        let outcome = client_handle.join().expect("client thread panicked");
+        assert!(
+            matches!(outcome, ClientSendOutcome::Delivered),
+            "post-write disconnect during FlushFileBuffers must be treated as Delivered"
+        );
     }
 }
