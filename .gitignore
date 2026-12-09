@@ -1,0 +1,5 @@
+.superpowers/
+/target
+*.tmp
+installer/Output/
+.DS_Store
