@@ -3,11 +3,12 @@
 use qc_core::converter::EngineId;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
 use std::io::{self, BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::RwLock;
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 use zip::ZipArchive;
 
@@ -18,6 +19,7 @@ pub const DEFAULT_MANIFEST_URL: &str =
 const EMBEDDED_MANIFEST_JSON: &str = include_str!("../../../engines.json");
 const MANIFEST_TIMEOUT: Duration = Duration::from_secs(5);
 const DOWNLOAD_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+const DOWNLOAD_READ_TIMEOUT: Duration = Duration::from_secs(30);
 const DOWNLOAD_CHUNK_SIZE: usize = 64 * 1024;
 const MAX_MANIFEST_BYTES: u64 = 1024 * 1024;
 const MAX_EXTRACTED_BYTES: u64 = 4 * 1024 * 1024 * 1024;
@@ -80,7 +82,9 @@ pub struct EngineManager {
     cache_root: PathBuf,
     manifest_url: String,
     fallback_json: String,
+    download_read_timeout: Duration,
     cached_manifest: RwLock<Option<EngineManifest>>,
+    install_locks: Mutex<HashMap<EngineId, Arc<Mutex<()>>>>,
 }
 
 impl EngineManager {
@@ -99,8 +103,16 @@ impl EngineManager {
             cache_root,
             manifest_url,
             fallback_json,
+            download_read_timeout: DOWNLOAD_READ_TIMEOUT,
             cached_manifest: RwLock::new(None),
+            install_locks: Mutex::new(HashMap::new()),
         }
+    }
+
+    /// Sets the per-read idle timeout applied while streaming archive downloads.
+    pub fn with_download_read_timeout(mut self, timeout: Duration) -> Self {
+        self.download_read_timeout = timeout;
+        self
     }
 
     /// Returns the default per-user engine cache root `%LocalAppData%\QuickConvert\engines`.
@@ -188,6 +200,18 @@ impl EngineManager {
 
         check_cancelled(cancel)?;
 
+        let install_lock = self.engine_install_lock(id);
+        let _install_guard = install_lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+
+        if let Some(existing) = self.executable_path(id) {
+            on_progress(1.0);
+            return Ok(existing);
+        }
+
+        check_cancelled(cancel)?;
+
         let manifest = self.load_manifest();
         let spec = manifest
             .engines
@@ -201,7 +225,13 @@ impl EngineManager {
 
         let (dl_guard, dl_file) =
             TempFileGuard::new_in(&self.cache_root, &format!(".dl-{slug}"), "tmp")?;
-        let actual_sha256 = download_and_hash(&spec, dl_file, cancel, on_progress)?;
+        let actual_sha256 = download_and_hash(
+            &spec,
+            dl_file,
+            self.download_read_timeout,
+            cancel,
+            on_progress,
+        )?;
 
         check_cancelled(cancel)?;
 
@@ -239,12 +269,25 @@ impl EngineManager {
 
     /// Removes the cached installation directory for `id`, succeeding if already absent.
     pub fn remove_engine(&self, id: EngineId) -> io::Result<()> {
+        let install_lock = self.engine_install_lock(id);
+        let _install_guard = install_lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+
         let dir = self.cache_root.join(engine_slug(id));
         match std::fs::remove_dir_all(&dir) {
             Ok(()) => Ok(()),
             Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
             Err(e) => Err(e),
         }
+    }
+
+    fn engine_install_lock(&self, id: EngineId) -> Arc<Mutex<()>> {
+        let mut locks = self
+            .install_locks
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        Arc::clone(locks.entry(id).or_insert_with(|| Arc::new(Mutex::new(()))))
     }
 
     fn fetch_remote_manifest(&self) -> Option<EngineManifest> {
@@ -334,13 +377,18 @@ fn validate_spec(spec: &EngineSpec) -> Result<PathBuf, EngineDownloadError> {
 fn download_and_hash(
     spec: &EngineSpec,
     file: File,
+    read_timeout: Duration,
     cancel: &AtomicBool,
     on_progress: &dyn Fn(f32),
 ) -> Result<String, EngineDownloadError> {
     check_cancelled(cancel)?;
 
+    // `reqwest::blocking::ClientBuilder::timeout` applies per operation (response header wait and
+    // each `Response::read` chunk), preventing stalled sockets without capping steady multi-chunk
+    // transfers of large archives.
     let client = reqwest::blocking::Client::builder()
         .connect_timeout(DOWNLOAD_CONNECT_TIMEOUT)
+        .timeout(read_timeout)
         .build()
         .map_err(|e| EngineDownloadError::Network(e.to_string()))?;
 
