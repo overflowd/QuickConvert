@@ -6,6 +6,7 @@ use qc_core::config::VisibilityMode;
 use qc_core::i18n::LocaleCatalog;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+use std::time::{Duration, Instant};
 use tray_icon::menu::{Menu, MenuEvent, MenuId, MenuItem};
 use tray_icon::{Icon, TrayIcon, TrayIconBuilder};
 use windows::core::{h, HSTRING};
@@ -15,8 +16,17 @@ use windows::UI::Notifications::{
     NotificationData, NotificationUpdateResult, ToastNotification, ToastNotificationManager,
 };
 
-/// Minimum elapsed time (ms) before long-job progress or success toasts emit by default.
+/// Minimum elapsed time (ms) before long-job success toasts emit when short notifications are off.
 pub const SHORT_JOB_THRESHOLD_MS: u64 = 2_000;
+
+/// Minimum elapsed time (ms) before a live progress bar toast appears.
+///
+/// Short enough that multi-second conversions appear near 0-10% instead of ~40%,
+/// while instantaneous sub-400ms conversions never flicker a progress toast.
+pub const PROGRESS_TOAST_THRESHOLD_MS: u64 = 400;
+
+const DISMISS_GRACE_PERIOD: Duration = Duration::from_secs(1);
+const DISMISS_STREAK_THRESHOLD: u8 = 3;
 
 /// Application User Model ID registered for QuickConvert toast notifications.
 pub const APP_USER_MODEL_ID: &str = "QuickConvert.App";
@@ -69,7 +79,7 @@ impl NotificationPolicy {
                 matches!(
                     self.visibility,
                     VisibilityMode::Silent | VisibilityMode::SystemTray
-                ) && elapsed_ms >= SHORT_JOB_THRESHOLD_MS
+                ) && elapsed_ms >= PROGRESS_TOAST_THRESHOLD_MS
             }
             ToastKind::Success => match self.visibility {
                 VisibilityMode::TaskbarProgress => false,
@@ -137,7 +147,10 @@ pub fn ensure_notification_icon_file() -> Option<PathBuf> {
 struct ActiveProgressToast {
     app_id: String,
     seq: u32,
+    created_at: Instant,
+    not_found_streak: u8,
     dismissed: bool,
+    last_payload: (String, String, String),
 }
 
 #[derive(Debug, Default)]
@@ -149,14 +162,22 @@ struct ProgressSessionState {
 enum ProgressDispatch {
     CreateInitial,
     UpdateInPlace { app_id: String, seq: u32 },
+    SkipUnchanged,
     SkipDismissed,
 }
 
 impl ProgressSessionState {
-    fn plan_progress(&mut self) -> ProgressDispatch {
+    fn plan_progress(&mut self, body: &str, value_str: &str, pct_str: &str) -> ProgressDispatch {
         match &mut self.active {
             None => ProgressDispatch::CreateInitial,
             Some(active) if active.dismissed => ProgressDispatch::SkipDismissed,
+            Some(active)
+                if active.last_payload.0 == body
+                    && active.last_payload.1 == value_str
+                    && active.last_payload.2 == pct_str =>
+            {
+                ProgressDispatch::SkipUnchanged
+            }
             Some(active) => {
                 active.seq = active.seq.saturating_add(1).max(2);
                 ProgressDispatch::UpdateInPlace {
@@ -167,17 +188,39 @@ impl ProgressSessionState {
         }
     }
 
-    fn mark_created(&mut self, app_id: String) {
+    fn mark_created(
+        &mut self,
+        app_id: String,
+        body: &str,
+        value_str: &str,
+        pct_str: &str,
+        now: Instant,
+    ) {
         self.active = Some(ActiveProgressToast {
             app_id,
             seq: 1,
+            created_at: now,
+            not_found_streak: 0,
             dismissed: false,
+            last_payload: (body.to_string(), value_str.to_string(), pct_str.to_string()),
         });
     }
 
-    fn mark_dismissed(&mut self) {
+    fn record_update_found(&mut self, body: &str, value_str: &str, pct_str: &str) {
         if let Some(active) = &mut self.active {
-            active.dismissed = true;
+            active.not_found_streak = 0;
+            active.last_payload = (body.to_string(), value_str.to_string(), pct_str.to_string());
+        }
+    }
+
+    fn record_update_not_found(&mut self, now: Instant) {
+        if let Some(active) = &mut self.active {
+            active.not_found_streak = active.not_found_streak.saturating_add(1);
+            if now.saturating_duration_since(active.created_at) >= DISMISS_GRACE_PERIOD
+                || active.not_found_streak >= DISMISS_STREAK_THRESHOLD
+            {
+                active.dismissed = true;
+            }
         }
     }
 
@@ -222,9 +265,9 @@ impl Notifier for WindowsToastNotifier {
 
         match kind {
             ToastKind::Progress { fraction } => {
-                let (clamped, pct) = normalize_progress_fraction(fraction);
-                match session.plan_progress() {
-                    ProgressDispatch::SkipDismissed => {}
+                let (value_str, pct_str) = format_progress_values(fraction);
+                match session.plan_progress(body, &value_str, &pct_str) {
+                    ProgressDispatch::SkipDismissed | ProgressDispatch::SkipUnchanged => {}
                     ProgressDispatch::CreateInitial => {
                         if let Some(used_app_id) = self.show_with_fallback(|app_id| {
                             show_progress_toast(
@@ -232,18 +275,28 @@ impl Notifier for WindowsToastNotifier {
                                 self.icon_path.as_deref(),
                                 title,
                                 body,
-                                clamped,
-                                pct,
+                                &value_str,
+                                &pct_str,
                             )
                         }) {
-                            session.mark_created(used_app_id);
+                            session.mark_created(
+                                used_app_id,
+                                body,
+                                &value_str,
+                                &pct_str,
+                                Instant::now(),
+                            );
                         }
                     }
                     ProgressDispatch::UpdateInPlace { app_id, seq } => {
-                        if let Ok(NotificationUpdateResult::NotificationNotFound) =
-                            update_progress_toast(&app_id, body, clamped, pct, seq)
-                        {
-                            session.mark_dismissed();
+                        match update_progress_toast(&app_id, body, &value_str, &pct_str, seq) {
+                            Ok(NotificationUpdateResult::Succeeded) => {
+                                session.record_update_found(body, &value_str, &pct_str);
+                            }
+                            Ok(NotificationUpdateResult::NotificationNotFound) => {
+                                session.record_update_not_found(Instant::now());
+                            }
+                            _ => {}
                         }
                     }
                 }
@@ -281,14 +334,21 @@ impl WindowsToastNotifier {
     }
 }
 
-fn normalize_progress_fraction(fraction: f32) -> (f32, u32) {
-    let clamped = if fraction.is_finite() {
-        fraction.clamp(0.0, 1.0)
+fn format_progress_values(fraction: f32) -> (String, String) {
+    if fraction.is_finite() {
+        let clamped = fraction.clamp(0.0, 1.0);
+        let pct = (clamped * 100.0).round() as u32;
+        (format!("{clamped:.4}"), format!("{pct}%"))
     } else {
-        0.0
-    };
-    let pct = (clamped * 100.0).round() as u32;
-    (clamped, pct)
+        ("indeterminate".to_string(), String::new())
+    }
+}
+
+fn split_progress_body(body: &str) -> (&str, &str) {
+    match body.split_once('\n') {
+        Some((title, status)) => (title.trim(), status.trim()),
+        None => ("", body.trim()),
+    }
 }
 
 fn path_to_file_uri(path: &Path) -> String {
@@ -336,15 +396,16 @@ fn append_silent_audio(
 
 fn build_progress_data(
     body: &str,
-    clamped: f32,
-    pct: u32,
+    value_str: &str,
+    pct_str: &str,
     seq: u32,
 ) -> windows::core::Result<NotificationData> {
+    let (progress_title, progress_status) = split_progress_body(body);
     let map = StringMap::new()?;
-    map.Insert(h!("progressTitle"), &HSTRING::from(body))?;
-    map.Insert(h!("progressStatus"), &HSTRING::from(body))?;
-    map.Insert(h!("progressValue"), &HSTRING::from(format!("{clamped:.4}")))?;
-    map.Insert(h!("progressValueString"), &HSTRING::from(format!("{pct}%")))?;
+    map.Insert(h!("progressTitle"), &HSTRING::from(progress_title))?;
+    map.Insert(h!("progressStatus"), &HSTRING::from(progress_status))?;
+    map.Insert(h!("progressValue"), &HSTRING::from(value_str))?;
+    map.Insert(h!("progressValueString"), &HSTRING::from(pct_str))?;
     NotificationData::CreateNotificationDataWithValuesAndSequenceNumber(&map, seq)
 }
 
@@ -353,8 +414,8 @@ fn show_progress_toast(
     icon_path: Option<&Path>,
     title: &str,
     body: &str,
-    clamped: f32,
-    pct: u32,
+    value_str: &str,
+    pct_str: &str,
 ) -> windows::core::Result<()> {
     let xml_doc = XmlDocument::new()?;
     let toast_el = xml_doc.CreateElement(h!("toast"))?;
@@ -385,7 +446,7 @@ fn show_progress_toast(
     let toast = ToastNotification::CreateToastNotification(&xml_doc)?;
     toast.SetTag(&HSTRING::from(PROGRESS_TOAST_TAG))?;
     toast.SetGroup(&HSTRING::from(PROGRESS_TOAST_GROUP))?;
-    let data = build_progress_data(body, clamped, pct, 1)?;
+    let data = build_progress_data(body, value_str, pct_str, 1)?;
     toast.SetData(&data)?;
 
     let notifier = ToastNotificationManager::CreateToastNotifierWithId(&HSTRING::from(app_id))?;
@@ -396,11 +457,11 @@ fn show_progress_toast(
 fn update_progress_toast(
     app_id: &str,
     body: &str,
-    clamped: f32,
-    pct: u32,
+    value_str: &str,
+    pct_str: &str,
     seq: u32,
 ) -> windows::core::Result<NotificationUpdateResult> {
-    let data = build_progress_data(body, clamped, pct, seq)?;
+    let data = build_progress_data(body, value_str, pct_str, seq)?;
     let notifier = ToastNotificationManager::CreateToastNotifierWithId(&HSTRING::from(app_id))?;
     notifier.UpdateWithTagAndGroup(
         &data,
@@ -626,8 +687,8 @@ mod tests {
         assert!(!silent_default.should_emit(ToastKind::Success, 400));
         assert!(silent_default.should_emit(ToastKind::Success, 2_500));
         assert!(silent_default.should_emit(ToastKind::Error, 100));
-        assert!(silent_default.should_emit(ToastKind::Progress { fraction: 0.5 }, 2_500));
-        assert!(!silent_default.should_emit(ToastKind::Progress { fraction: 0.5 }, 500));
+        assert!(silent_default.should_emit(ToastKind::Progress { fraction: 0.5 }, 400));
+        assert!(!silent_default.should_emit(ToastKind::Progress { fraction: 0.5 }, 300));
         assert!(silent_default.should_emit(ToastKind::Info, 0));
 
         let silent_notify_short = NotificationPolicy {
@@ -697,30 +758,77 @@ mod tests {
 
     #[test]
     fn progress_session_updates_in_place_without_recreating_and_respects_dismissal() {
+        let t0 = Instant::now();
         let mut session = ProgressSessionState::default();
-        assert_eq!(session.plan_progress(), ProgressDispatch::CreateInitial);
-
-        session.mark_created(APP_USER_MODEL_ID.to_string());
         assert_eq!(
-            session.plan_progress(),
+            session.plan_progress("Converting", "0.1000", "10%"),
+            ProgressDispatch::CreateInitial
+        );
+
+        session.mark_created(
+            APP_USER_MODEL_ID.to_string(),
+            "Converting",
+            "0.1000",
+            "10%",
+            t0,
+        );
+        // Identical payload skips redundant OS IPC update.
+        assert_eq!(
+            session.plan_progress("Converting", "0.1000", "10%"),
+            ProgressDispatch::SkipUnchanged
+        );
+        assert_eq!(
+            session.plan_progress("Converting", "0.2500", "25%"),
             ProgressDispatch::UpdateInPlace {
                 app_id: APP_USER_MODEL_ID.to_string(),
                 seq: 2,
             }
         );
+
+        // Single early NotificationNotFound during OS toast indexing must not kill updates.
+        session.record_update_not_found(t0 + Duration::from_millis(200));
         assert_eq!(
-            session.plan_progress(),
+            session.plan_progress("Converting", "0.4000", "40%"),
             ProgressDispatch::UpdateInPlace {
                 app_id: APP_USER_MODEL_ID.to_string(),
                 seq: 3,
             }
         );
 
-        session.mark_dismissed();
-        assert_eq!(session.plan_progress(), ProgressDispatch::SkipDismissed);
+        // NotificationNotFound after grace period marks dismissed and suppresses further updates.
+        session.record_update_not_found(t0 + DISMISS_GRACE_PERIOD);
+        assert_eq!(
+            session.plan_progress("Converting", "0.6000", "60%"),
+            ProgressDispatch::SkipDismissed
+        );
 
         session.clear();
-        assert_eq!(session.plan_progress(), ProgressDispatch::CreateInitial);
+        assert_eq!(
+            session.plan_progress("Converting", "0.0000", "0%"),
+            ProgressDispatch::CreateInitial
+        );
+    }
+
+    #[test]
+    fn format_progress_values_and_body_split_handle_indeterminate_and_avoid_duplication() {
+        assert_eq!(
+            format_progress_values(0.425),
+            ("0.4250".to_string(), "43%".to_string())
+        );
+        assert_eq!(
+            format_progress_values(1.5),
+            ("1.0000".to_string(), "100%".to_string())
+        );
+        assert_eq!(
+            format_progress_values(f32::NAN),
+            ("indeterminate".to_string(), String::new())
+        );
+
+        assert_eq!(split_progress_body("Converting"), ("", "Converting"));
+        assert_eq!(
+            split_progress_body("clip.mp4\nConverting"),
+            ("clip.mp4", "Converting")
+        );
     }
 
     #[test]

@@ -5,7 +5,7 @@ use qc_core::converter::EngineId;
 use qc_core::i18n::LocaleCatalog;
 use qc_core::output::ConversionOutput;
 use qc_engines::CREATE_NO_WINDOW;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -29,6 +29,10 @@ pub enum ProgressMessage {
     ItemStarted {
         index: usize,
         name: String,
+    },
+    ItemProgress {
+        index: usize,
+        fraction: f32,
     },
     ItemFinished {
         index: usize,
@@ -84,6 +88,7 @@ struct ProgressApp {
     cancel: Arc<AtomicBool>,
     total: usize,
     completed_indices: BTreeSet<usize>,
+    item_progress: BTreeMap<usize, f32>,
     succeeded: usize,
     failed: usize,
     current_index: usize,
@@ -108,6 +113,7 @@ impl ProgressApp {
             cancel,
             total: 0,
             completed_indices: BTreeSet::new(),
+            item_progress: BTreeMap::new(),
             succeeded: 0,
             failed: 0,
             current_index: 0,
@@ -160,8 +166,25 @@ impl ProgressApp {
                 self.current_index = index;
                 self.current_item = Some(name);
             }
+            ProgressMessage::ItemProgress { index, fraction } => {
+                if self.completed_indices.contains(&index) {
+                    return;
+                }
+                if fraction.is_finite() {
+                    let clamped = fraction.clamp(0.0, 1.0);
+                    let entry = self.item_progress.entry(index).or_insert(0.0);
+                    *entry = if entry.is_finite() {
+                        entry.max(clamped)
+                    } else {
+                        clamped
+                    };
+                } else {
+                    self.item_progress.entry(index).or_insert(f32::NAN);
+                }
+            }
             ProgressMessage::ItemFinished { index, output } => {
                 if self.completed_indices.insert(index) {
+                    self.item_progress.insert(index, 1.0);
                     match output {
                         Ok(out) => {
                             self.succeeded += 1;
@@ -254,14 +277,31 @@ impl eframe::App for ProgressApp {
                     ui.label(status_text);
                     ui.add_space(6.0);
 
-                    let progress = if self.done {
-                        1.0
-                    } else if self.total == 0 {
-                        0.0
+                    let single_indeterminate = !self.done
+                        && self.total == 1
+                        && self
+                            .item_progress
+                            .get(&0)
+                            .is_some_and(|v| !v.is_finite());
+
+                    if single_indeterminate {
+                        ui.add(egui::ProgressBar::new(0.0).animate(true));
                     } else {
-                        (self.completed_indices.len() as f32 / self.total as f32).clamp(0.0, 1.0)
-                    };
-                    ui.add(egui::ProgressBar::new(progress).show_percentage());
+                        let progress = if self.done {
+                            1.0
+                        } else if self.total == 0 {
+                            0.0
+                        } else {
+                            let sum: f32 = self
+                                .item_progress
+                                .values()
+                                .filter(|v| v.is_finite())
+                                .map(|v| v.clamp(0.0, 1.0))
+                                .sum();
+                            (sum / self.total as f32).clamp(0.0, 1.0)
+                        };
+                        ui.add(egui::ProgressBar::new(progress).show_percentage());
+                    }
                 }
 
                 ui.add_space(8.0);

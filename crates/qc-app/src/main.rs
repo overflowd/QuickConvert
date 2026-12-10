@@ -15,11 +15,11 @@ use qc_engines::{engine_short_name, EngineManager, EngineRouter, RouterEvent};
 use qc_shell::{
     aggregate_invocation, max_parallelism_for, run_batch, BatchConfig, BatchRole,
     NotificationPolicy, Notifier, RegistryMenuManager, ToastKind, TrayAction, TrayHandle,
-    WindowsToastNotifier, SHORT_JOB_THRESHOLD_MS,
+    WindowsToastNotifier, PROGRESS_TOAST_THRESHOLD_MS, SHORT_JOB_THRESHOLD_MS,
 };
 use std::path::PathBuf;
 use std::process::{Command, ExitCode};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
@@ -27,7 +27,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     MB_SETFOREGROUND, MB_TOPMOST, MB_YESNO, MSG, PM_REMOVE,
 };
 
-const PROGRESS_TOAST_INTERVAL_MS: u64 = 300;
+const PROGRESS_TOAST_INTERVAL_MS: u64 = 200;
 
 fn main() -> ExitCode {
     let command = match parse_args(std::env::args()) {
@@ -267,7 +267,12 @@ fn run_with_progress_window(
                 RouterEvent::EngineDownloadProgress { engine, fraction } => {
                     let _ = tx.send(ProgressMessage::EngineDownloading { engine, fraction });
                 }
-                RouterEvent::ConversionProgress(_) => {}
+                RouterEvent::ConversionProgress(fraction) => {
+                    let _ = tx.send(ProgressMessage::ItemProgress {
+                        index: idx,
+                        fraction,
+                    });
+                }
             });
 
             if res.is_ok() && recycle_original {
@@ -333,13 +338,20 @@ fn run_headless_batch(
     let cancel = Arc::new(AtomicBool::new(false));
     let started = Instant::now();
     let total = paths.len().max(1);
+    let item_counter = AtomicUsize::new(0);
     let completed = AtomicUsize::new(0);
+    let batch_progress = BatchProgressTracker::new(total);
     let engine_was_downloaded = AtomicBool::new(false);
     let progress_toast_shown = AtomicBool::new(false);
     let last_progress_toast_ms = AtomicU64::new(0);
 
     let execute = || {
         run_batch(paths, max_workers, &cancel, |src| {
+            let idx = item_counter.fetch_add(1, Ordering::Relaxed);
+            let file_name = src
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| src.display().to_string());
             let job = ConversionJob {
                 source: src.to_path_buf(),
                 target,
@@ -362,7 +374,7 @@ fn run_headless_batch(
                                 "QuickConvert",
                                 &body,
                                 ToastKind::Progress { fraction: 0.0 },
-                                elapsed_ms.max(SHORT_JOB_THRESHOLD_MS),
+                                elapsed_ms.max(PROGRESS_TOAST_THRESHOLD_MS),
                             );
                         }
                     }
@@ -382,16 +394,21 @@ fn run_headless_batch(
                         );
                     }
                     RouterEvent::ConversionProgress(fraction) => {
-                        let done = completed.load(Ordering::Relaxed);
-                        let batch_fraction =
-                            ((done as f32) + fraction.clamp(0.0, 1.0)) / total as f32;
+                        batch_progress.update(idx, fraction);
+                        let batch_fraction = batch_progress.aggregate();
                         let force_show = progress_toast_shown.load(Ordering::Relaxed);
+                        let body = format_conversion_toast_body(
+                            &file_name,
+                            completed.load(Ordering::Relaxed),
+                            total,
+                            &catalog.t("progress.converting"),
+                        );
                         maybe_notify_progress(
                             &policy,
                             &notifier,
                             &last_progress_toast_ms,
                             &progress_toast_shown,
-                            &catalog.t("progress.converting"),
+                            &body,
                             batch_fraction,
                             elapsed_ms,
                             force_show,
@@ -400,7 +417,27 @@ fn run_headless_batch(
                 }
             });
 
-            completed.fetch_add(1, Ordering::Relaxed);
+            batch_progress.mark_done(idx);
+            let done_now = completed.fetch_add(1, Ordering::Relaxed) + 1;
+            if progress_toast_shown.load(Ordering::Relaxed) {
+                let elapsed_ms = started.elapsed().as_millis() as u64;
+                let body = format_conversion_toast_body(
+                    &file_name,
+                    done_now,
+                    total,
+                    &catalog.t("progress.converting"),
+                );
+                maybe_notify_progress(
+                    &policy,
+                    &notifier,
+                    &last_progress_toast_ms,
+                    &progress_toast_shown,
+                    &body,
+                    batch_progress.aggregate(),
+                    elapsed_ms,
+                    true,
+                );
+            }
             if res.is_ok() && config.recycle_original {
                 let _ = move_to_recycle_bin(src);
             }
@@ -523,6 +560,97 @@ fn pump_win32_messages() {
     }
 }
 
+struct BatchProgressTracker {
+    items: Vec<AtomicU32>,
+}
+
+impl BatchProgressTracker {
+    fn new(total: usize) -> Self {
+        let len = total.max(1);
+        let items = (0..len)
+            .map(|_| AtomicU32::new(0.0f32.to_bits()))
+            .collect();
+        Self { items }
+    }
+
+    fn update(&self, index: usize, fraction: f32) {
+        let Some(slot) = self.items.get(index) else {
+            return;
+        };
+        if !fraction.is_finite() {
+            let _ = slot.compare_exchange(
+                0.0f32.to_bits(),
+                f32::NAN.to_bits(),
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            );
+            return;
+        }
+        let clamped = fraction.clamp(0.0, 1.0);
+        let mut cur_bits = slot.load(Ordering::Relaxed);
+        loop {
+            let cur = f32::from_bits(cur_bits);
+            let next = if cur.is_finite() {
+                cur.max(clamped)
+            } else {
+                clamped
+            };
+            let next_bits = next.to_bits();
+            if next_bits == cur_bits {
+                return;
+            }
+            match slot.compare_exchange_weak(
+                cur_bits,
+                next_bits,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => return,
+                Err(actual) => cur_bits = actual,
+            }
+        }
+    }
+
+    fn mark_done(&self, index: usize) {
+        if let Some(slot) = self.items.get(index) {
+            slot.store(1.0f32.to_bits(), Ordering::Relaxed);
+        }
+    }
+
+    fn aggregate(&self) -> f32 {
+        if self.items.len() == 1 {
+            return f32::from_bits(self.items[0].load(Ordering::Relaxed));
+        }
+        let sum: f32 = self
+            .items
+            .iter()
+            .map(|slot| {
+                let v = f32::from_bits(slot.load(Ordering::Relaxed));
+                if v.is_finite() {
+                    v.clamp(0.0, 1.0)
+                } else {
+                    0.0
+                }
+            })
+            .sum();
+        (sum / self.items.len() as f32).clamp(0.0, 1.0)
+    }
+}
+
+fn format_conversion_toast_body(
+    file_name: &str,
+    done: usize,
+    total: usize,
+    converting_label: &str,
+) -> String {
+    if total <= 1 {
+        format!("{file_name}\n{converting_label}")
+    } else {
+        let shown = done.min(total);
+        format!("{file_name} ({shown}/{total})\n{converting_label}")
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn maybe_notify_progress(
     policy: &NotificationPolicy,
@@ -535,7 +663,7 @@ fn maybe_notify_progress(
     force_show: bool,
 ) {
     let effective_elapsed = if force_show {
-        elapsed_ms.max(SHORT_JOB_THRESHOLD_MS)
+        elapsed_ms.max(PROGRESS_TOAST_THRESHOLD_MS)
     } else {
         elapsed_ms
     };
@@ -543,8 +671,14 @@ fn maybe_notify_progress(
     if !policy.should_emit(kind, effective_elapsed) {
         return;
     }
-    let prev = last_toast_ms.load(Ordering::Relaxed);
     let first_emit = !progress_toast_shown.load(Ordering::Relaxed);
+    let is_final = fraction.is_finite() && fraction >= 1.0 && !first_emit;
+    if is_final {
+        last_toast_ms.store(elapsed_ms, Ordering::Relaxed);
+        notifier.send("QuickConvert", body, kind);
+        return;
+    }
+    let prev = last_toast_ms.load(Ordering::Relaxed);
     if (first_emit || elapsed_ms.saturating_sub(prev) >= PROGRESS_TOAST_INTERVAL_MS)
         && last_toast_ms
             .compare_exchange(prev, elapsed_ms, Ordering::Relaxed, Ordering::Relaxed)
@@ -676,5 +810,66 @@ mod tests {
             || {},
         );
         assert_eq!(result, Err(()));
+    }
+
+    #[test]
+    fn batch_progress_tracker_is_monotonic_for_parallel_items_and_preserves_single_indeterminate() {
+        let single = BatchProgressTracker::new(1);
+        single.update(0, f32::NAN);
+        assert!(single.aggregate().is_nan());
+        // Finite update replaces indeterminate cleanly.
+        single.update(0, 0.35);
+        assert!((single.aggregate() - 0.35).abs() < 1e-5);
+        // Late indeterminate heartbeat must not overwrite finite progress.
+        single.update(0, f32::NAN);
+        assert!((single.aggregate() - 0.35).abs() < 1e-5);
+
+        let parallel = BatchProgressTracker::new(2);
+        parallel.update(0, 0.8);
+        assert!((parallel.aggregate() - 0.4).abs() < 1e-5);
+        // Second worker starting at 0.1 increases total to 0.45 instead of regressing to 0.05.
+        parallel.update(1, 0.1);
+        assert!((parallel.aggregate() - 0.45).abs() < 1e-5);
+        parallel.mark_done(0);
+        parallel.mark_done(1);
+        assert!((parallel.aggregate() - 1.0).abs() < 1e-5);
+    }
+
+    #[test]
+    fn maybe_notify_progress_emits_at_threshold_and_never_drops_final_100_percent() {
+        use std::sync::Mutex;
+
+        struct RecordingNotifier(Mutex<Vec<ToastKind>>);
+        impl Notifier for RecordingNotifier {
+            fn send(&self, _title: &str, _body: &str, kind: ToastKind) {
+                self.0.lock().unwrap().push(kind);
+            }
+        }
+
+        let notifier = RecordingNotifier(Mutex::new(Vec::new()));
+        let policy = NotificationPolicy {
+            visibility: VisibilityMode::Silent,
+            notify_on_short_success: false,
+        };
+        let last_ms = AtomicU64::new(0);
+        let shown = AtomicBool::new(false);
+
+        // Before 400ms threshold: suppressed.
+        maybe_notify_progress(&policy, &notifier, &last_ms, &shown, "a.mp4\nConverting", 0.05, 200, false);
+        assert!(notifier.0.lock().unwrap().is_empty());
+
+        // At 400ms threshold: emitted immediately.
+        maybe_notify_progress(&policy, &notifier, &last_ms, &shown, "a.mp4\nConverting", 0.10, 400, false);
+        assert_eq!(notifier.0.lock().unwrap().len(), 1);
+
+        // 50ms later (within throttle window): intermediate update throttled.
+        maybe_notify_progress(&policy, &notifier, &last_ms, &shown, "a.mp4\nConverting", 0.25, 450, true);
+        assert_eq!(notifier.0.lock().unwrap().len(), 1);
+
+        // 10ms later at 100%: final completion update bypasses throttle so toast reaches 100%.
+        maybe_notify_progress(&policy, &notifier, &last_ms, &shown, "a.mp4\nConverting", 1.0, 460, true);
+        let recorded = notifier.0.lock().unwrap();
+        assert_eq!(recorded.len(), 2);
+        assert_eq!(recorded[1], ToastKind::Progress { fraction: 1.0 });
     }
 }

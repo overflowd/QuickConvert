@@ -3,7 +3,7 @@
 use crate::manifest::{EngineDownloadError, EngineManager};
 use crate::registry::RouterEvent;
 use image::codecs::jpeg::JpegEncoder;
-use image::codecs::png::PngEncoder;
+use image::codecs::png::{CompressionType as PngCompression, FilterType as PngFilter, PngEncoder};
 use image::codecs::webp::WebPEncoder;
 use image::{ColorType, DynamicImage, ExtendedColorType, ImageEncoder, ImageReader, Rgb, RgbImage};
 use qc_core::config::{QualityPresets, VideoPreset};
@@ -36,10 +36,21 @@ pub fn build_ffmpeg_args(
     target: Format,
     quality: &QualityPresets,
 ) -> Vec<OsString> {
+    build_ffmpeg_args_with_audio(src, dst, target, quality, AudioStrategy::Default)
+}
+
+fn build_ffmpeg_args_with_audio(
+    src: &Path,
+    dst: &Path,
+    target: Format,
+    quality: &QualityPresets,
+    audio_strategy: AudioStrategy,
+) -> Vec<OsString> {
     let mut args = vec![
         OsString::from("-y"),
-        OsString::from("-v"),
-        OsString::from("error"),
+        OsString::from("-hide_banner"),
+        OsString::from("-loglevel"),
+        OsString::from("level+info"),
         OsString::from("-nostats"),
         OsString::from("-progress"),
         OsString::from("pipe:2"),
@@ -62,6 +73,16 @@ pub fn build_ffmpeg_args(
         );
     } else if is_audio(target) {
         args.push(OsString::from("-vn"));
+        match audio_strategy {
+            AudioStrategy::MixAll { count } => {
+                push_amix_filter(&mut args, count);
+                push_strs(&mut args, &["-map", "[aout]"]);
+            }
+            AudioStrategy::PreserveSeparate => {
+                push_strs(&mut args, &["-map", "0:a:0"]);
+            }
+            AudioStrategy::Default => {}
+        }
         match target {
             Format::Mp3 => push_strs(&mut args, &["-c:a", "libmp3lame", "-b:a", &audio_kbps]),
             Format::Aac | Format::M4a => {
@@ -74,10 +95,21 @@ pub fn build_ffmpeg_args(
             _ => {}
         }
     } else if is_video(target) {
+        match audio_strategy {
+            AudioStrategy::MixAll { count } => {
+                push_amix_filter(&mut args, count);
+                push_strs(&mut args, &["-map", "0:v:0", "-map", "[aout]"]);
+            }
+            AudioStrategy::PreserveSeparate => {
+                push_strs(&mut args, &["-map", "0:v:0", "-map", "0:a?"]);
+            }
+            AudioStrategy::Default => {}
+        }
+
         let (preset, x264_crf, vp9_crf, vp9_cpu) = match quality.video_preset {
-            VideoPreset::Fast => ("fast", "26", "34", "4"),
-            VideoPreset::Balanced => ("medium", "22", "30", "2"),
-            VideoPreset::High => ("slow", "18", "24", "1"),
+            VideoPreset::Fast => ("veryfast", "26", "34", "5"),
+            VideoPreset::Balanced => ("fast", "22", "30", "4"),
+            VideoPreset::High => ("medium", "18", "24", "2"),
         };
 
         match target {
@@ -160,6 +192,10 @@ pub fn build_ffmpeg_args(
                         "good",
                         "-cpu-used",
                         vp9_cpu,
+                        "-row-mt",
+                        "1",
+                        "-tile-columns",
+                        "2",
                         "-c:a",
                         "libopus",
                         "-b:a",
@@ -368,10 +404,14 @@ impl CliEngineConverter {
 
         let exe = self.ensure_engine_ready(engine, cancel, on_event)?;
         check_cancelled(cancel)?;
-        on_event(RouterEvent::ConversionProgress(0.1));
+        let initial_progress = match engine {
+            EngineId::Ffmpeg => 0.0,
+            _ => f32::NAN,
+        };
+        on_event(RouterEvent::ConversionProgress(initial_progress));
 
         let output = match engine {
-            EngineId::Ffmpeg => self.run_ffmpeg(&exe, job, cancel, on_event)?,
+            EngineId::Ffmpeg => self.run_ffmpeg(&exe, src, meta.len(), job, cancel, on_event)?,
             EngineId::LibreOffice => self.run_libreoffice(&exe, job, cancel, on_event)?,
             EngineId::PdfRenderer => self.run_pdf_renderer(&exe, job, cancel, on_event)?,
             EngineId::ImageMagick => self.run_imagemagick(&exe, job, cancel, on_event)?,
@@ -409,12 +449,55 @@ impl CliEngineConverter {
     fn run_ffmpeg(
         &self,
         exe: &Path,
+        src_fmt: Format,
+        src_len: u64,
         job: &ConversionJob,
         cancel: &AtomicBool,
         on_event: &dyn Fn(RouterEvent),
     ) -> Result<ConversionOutput, ConversionError> {
         let staged = AtomicOutputFile::new_near(&job.source, job.target.extension())?;
-        let args = build_ffmpeg_args(&job.source, staged.temp_path(), job.target, &job.quality);
+
+        // Probe container inputs once so we can both detect multi-track audio and pick lossless remux.
+        let probed = if (is_video(src_fmt) || src_fmt == Format::M4a) && job.target != Format::Gif {
+            probe_media_streams(exe, &job.source)
+        } else {
+            None
+        };
+        let audio_strategy = probed
+            .as_ref()
+            .map_or(AudioStrategy::Default, |m| {
+                decide_audio_strategy(&m.audio_streams)
+            });
+
+        if let Some(remux_args) = try_build_ffmpeg_remux_args(
+            src_fmt,
+            src_len,
+            probed.as_ref(),
+            audio_strategy,
+            &job.source,
+            staged.temp_path(),
+            job.target,
+            &job.quality,
+        ) {
+            match run_cli_process(EngineId::Ffmpeg, exe, &remux_args, cancel, on_event) {
+                Ok(()) if ensure_non_empty_file(EngineId::Ffmpeg, staged.temp_path()).is_ok() => {
+                    let final_path = staged.commit()?;
+                    return Ok(ConversionOutput::SingleFile(final_path));
+                }
+                Err(ConversionError::Cancelled) => return Err(ConversionError::Cancelled),
+                _ => {
+                    let _ = std::fs::remove_file(staged.temp_path());
+                }
+            }
+        }
+
+        let args = build_ffmpeg_args_with_audio(
+            &job.source,
+            staged.temp_path(),
+            job.target,
+            &job.quality,
+            audio_strategy,
+        );
         run_cli_process(EngineId::Ffmpeg, exe, &args, cancel, on_event)?;
         ensure_non_empty_file(EngineId::Ffmpeg, staged.temp_path())?;
         let final_path = staged.commit()?;
@@ -630,6 +713,293 @@ fn path_to_libreoffice_uri(path: &Path) -> String {
     encoded
 }
 
+#[derive(Debug, Default)]
+struct FfmpegProgressState {
+    duration_us: Option<u64>,
+    latest_out_time_us: Option<u64>,
+    last_emitted: Option<f32>,
+}
+
+impl FfmpegProgressState {
+    fn feed_line(&mut self, line: &str) -> Option<f32> {
+        if let Some(val) = line.strip_prefix("out_time_us=") {
+            if let Some(us) = parse_ffmpeg_time_us(val) {
+                self.latest_out_time_us = Some(us);
+            }
+            return None;
+        }
+        if let Some(val) = line.strip_prefix("out_time=") {
+            if self.latest_out_time_us.is_none() {
+                if let Some(us) = parse_hms_to_us(val.trim()) {
+                    self.latest_out_time_us = Some(us);
+                }
+            }
+            return None;
+        }
+        if line == "progress=continue" {
+            if let (Some(dur), Some(out)) = (self.duration_us.filter(|&d| d > 0), self.latest_out_time_us) {
+                let raw = (out as f64 / dur as f64).clamp(0.0, 0.99) as f32;
+                let mono = self.last_emitted.map_or(raw, |prev| prev.max(raw));
+                self.last_emitted = Some(mono);
+                return Some(mono);
+            }
+            return Some(f32::NAN);
+        }
+        if line == "progress=end" {
+            if self.duration_us.is_some() || self.last_emitted.is_some() {
+                let frac = self.last_emitted.map_or(0.99, |prev| prev.max(0.99));
+                self.last_emitted = Some(frac);
+                return Some(frac);
+            }
+            return None;
+        }
+        if let Some(dur) = parse_ffmpeg_duration_us(line) {
+            self.duration_us = Some(self.duration_us.map_or(dur, |prev| prev.max(dur)));
+        }
+        None
+    }
+}
+
+/// Minimum source size (bytes) before using `MKV -> MP4/MOV` video stream-copy.
+const MKV_PROBE_MIN_BYTES: u64 = 2 * 1024 * 1024;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AudioStrategy {
+    Default,
+    MixAll { count: usize },
+    PreserveSeparate,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct AudioStreamInfo {
+    codec: String,
+    language: Option<String>,
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+struct MediaStreams {
+    video_codec: Option<String>,
+    audio_streams: Vec<AudioStreamInfo>,
+}
+
+fn decide_audio_strategy(streams: &[AudioStreamInfo]) -> AudioStrategy {
+    if streams.len() < 2 {
+        return AudioStrategy::Default;
+    }
+    let mut distinct_langs = std::collections::HashSet::new();
+    for s in streams {
+        if let Some(lang) = &s.language {
+            distinct_langs.insert(lang.as_str());
+        }
+    }
+    if distinct_langs.len() >= 2 {
+        AudioStrategy::PreserveSeparate
+    } else {
+        AudioStrategy::MixAll {
+            count: streams.len(),
+        }
+    }
+}
+
+fn push_amix_filter(args: &mut Vec<OsString>, count: usize) {
+    let mut expr = String::new();
+    for idx in 0..count {
+        let _ = write!(&mut expr, "[0:a:{idx}]");
+    }
+    let _ = write!(
+        &mut expr,
+        "amix=inputs={count}:duration=longest:dropout_transition=0:normalize=0,alimiter=limit=0.98:attack=5:release=50[aout]"
+    );
+    args.push(OsString::from("-filter_complex"));
+    args.push(OsString::from(expr));
+}
+
+#[allow(clippy::too_many_arguments)]
+fn try_build_ffmpeg_remux_args(
+    src_fmt: Format,
+    src_len: u64,
+    probed: Option<&MediaStreams>,
+    audio_strategy: AudioStrategy,
+    src: &Path,
+    dst: &Path,
+    target: Format,
+    quality: &QualityPresets,
+) -> Option<Vec<OsString>> {
+    if !is_video(src_fmt) || !is_video(target) {
+        return None;
+    }
+
+    // Any video -> MKV and MP4 <-> MOV can safely copy video losslessly.
+    let direct_remux = target == Format::Mkv
+        || matches!((src_fmt, target), (Format::Mp4, Format::Mov) | (Format::Mov, Format::Mp4));
+    if direct_remux {
+        return Some(build_remux_args(
+            src,
+            dst,
+            target,
+            None,
+            true,
+            audio_strategy,
+            quality,
+        ));
+    }
+
+    // For MKV -> MP4/MOV on non-trivial files, copy H.264/HEVC video losslessly while
+    // transcoding incompatible codecs (VP9/AV1) for universal playback.
+    if src_fmt == Format::Mkv
+        && matches!(target, Format::Mp4 | Format::Mov)
+        && src_len >= MKV_PROBE_MIN_BYTES
+    {
+        let streams = probed?;
+        let video_codec = streams.video_codec.as_deref()?;
+        if !matches!(video_codec, "h264" | "hevc") {
+            return None;
+        }
+        let copy_audio = streams
+            .audio_streams
+            .iter()
+            .all(|a| matches!(a.codec.as_str(), "aac" | "mp3"));
+        let hevc_tag = (video_codec == "hevc").then_some("hvc1");
+        return Some(build_remux_args(
+            src,
+            dst,
+            target,
+            hevc_tag,
+            copy_audio,
+            audio_strategy,
+            quality,
+        ));
+    }
+
+    None
+}
+
+fn build_remux_args(
+    src: &Path,
+    dst: &Path,
+    target: Format,
+    video_tag: Option<&str>,
+    copy_audio: bool,
+    audio_strategy: AudioStrategy,
+    quality: &QualityPresets,
+) -> Vec<OsString> {
+    let mut args = vec![
+        OsString::from("-y"),
+        OsString::from("-hide_banner"),
+        OsString::from("-loglevel"),
+        OsString::from("level+info"),
+        OsString::from("-nostats"),
+        OsString::from("-progress"),
+        OsString::from("pipe:2"),
+        OsString::from("-i"),
+        src.as_os_str().to_os_string(),
+    ];
+
+    match audio_strategy {
+        AudioStrategy::MixAll { count } => {
+            push_amix_filter(&mut args, count);
+            push_strs(&mut args, &["-map", "0:v:0", "-map", "[aout]", "-c:v", "copy"]);
+            if let Some(tag) = video_tag {
+                push_strs(&mut args, &["-tag:v", tag]);
+            }
+            let audio_kbps = format!("{}k", quality.audio_bitrate_kbps.clamp(32, 512));
+            push_strs(&mut args, &["-c:a", "aac", "-b:a", &audio_kbps]);
+        }
+        AudioStrategy::Default | AudioStrategy::PreserveSeparate => {
+            push_strs(&mut args, &["-map", "0:v:0", "-map", "0:a?", "-c:v", "copy"]);
+            if let Some(tag) = video_tag {
+                push_strs(&mut args, &["-tag:v", tag]);
+            }
+            if copy_audio {
+                push_strs(&mut args, &["-c:a", "copy"]);
+            } else {
+                let audio_kbps = format!("{}k", quality.audio_bitrate_kbps.clamp(32, 512));
+                push_strs(&mut args, &["-c:a", "aac", "-b:a", &audio_kbps]);
+            }
+        }
+    }
+
+    if matches!(target, Format::Mp4 | Format::Mov) {
+        push_strs(&mut args, &["-movflags", "+faststart"]);
+    }
+    args.push(dst.as_os_str().to_os_string());
+    args
+}
+
+fn probe_media_streams(ffmpeg_exe: &Path, src: &Path) -> Option<MediaStreams> {
+    let ffprobe_exe = ffmpeg_exe.with_file_name("ffprobe.exe");
+    if !ffprobe_exe.is_file() {
+        return None;
+    }
+    let output = Command::new(ffprobe_exe)
+        .args([
+            OsString::from("-v"),
+            OsString::from("error"),
+            OsString::from("-show_entries"),
+            OsString::from("stream=codec_type,codec_name:stream_tags=language"),
+            OsString::from("-of"),
+            OsString::from("default=noprint_wrappers=0"),
+            src.as_os_str().to_os_string(),
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    Some(parse_ffprobe_streams(&String::from_utf8_lossy(&output.stdout)))
+}
+
+fn normalize_language_tag(raw: &str) -> Option<String> {
+    let norm = raw.trim().to_ascii_lowercase();
+    if norm.is_empty() || matches!(norm.as_str(), "und" | "unk" | "unknown" | "mul") {
+        None
+    } else {
+        Some(norm)
+    }
+}
+
+fn parse_ffprobe_streams(stdout: &str) -> MediaStreams {
+    let mut streams = MediaStreams::default();
+    let mut cur_type: Option<String> = None;
+    let mut cur_name: Option<String> = None;
+    let mut cur_lang: Option<String> = None;
+
+    for raw_line in stdout.lines() {
+        let line = raw_line.trim();
+        if line == "[STREAM]" {
+            cur_type = None;
+            cur_name = None;
+            cur_lang = None;
+        } else if line == "[/STREAM]" {
+            match (cur_type.as_deref(), cur_name.take()) {
+                (Some("video"), Some(name)) if streams.video_codec.is_none() => {
+                    streams.video_codec = Some(name);
+                }
+                (Some("audio"), Some(name)) => {
+                    streams.audio_streams.push(AudioStreamInfo {
+                        codec: name,
+                        language: cur_lang.take(),
+                    });
+                }
+                _ => {}
+            }
+            cur_type = None;
+            cur_lang = None;
+        } else if let Some(v) = line.strip_prefix("codec_type=") {
+            cur_type = Some(v.trim().to_ascii_lowercase());
+        } else if let Some(v) = line.strip_prefix("codec_name=") {
+            cur_name = Some(v.trim().to_ascii_lowercase());
+        } else if let Some(v) = line.strip_prefix("TAG:language=") {
+            cur_lang = normalize_language_tag(v);
+        }
+    }
+    streams
+}
+
 fn run_cli_process(
     engine: EngineId,
     exe: &Path,
@@ -673,8 +1043,10 @@ fn run_cli_process(
         })
     });
 
-    let mut progress_ticks: u32 = 0;
+    let mut ff_progress = FfmpegProgressState::default();
     let mut error_lines: VecDeque<String> = VecDeque::new();
+    let mut fallback_lines: VecDeque<String> = VecDeque::new();
+    let mut poll_ticks: u32 = 0;
 
     let status = loop {
         if cancel.load(Ordering::Relaxed) {
@@ -686,21 +1058,46 @@ fn run_cli_process(
             return Err(ConversionError::Cancelled);
         }
 
-        drain_stderr_lines(engine, &rx, &mut progress_ticks, &mut error_lines, on_event);
+        drain_stderr_lines(
+            engine,
+            &rx,
+            &mut ff_progress,
+            &mut error_lines,
+            &mut fallback_lines,
+            on_event,
+        );
 
         match child.try_wait()? {
             Some(status) => break status,
-            None => std::thread::sleep(CANCEL_POLL_INTERVAL),
+            None => {
+                poll_ticks = poll_ticks.saturating_add(1);
+                if engine != EngineId::Ffmpeg && poll_ticks.is_multiple_of(5) {
+                    on_event(RouterEvent::ConversionProgress(f32::NAN));
+                }
+                std::thread::sleep(CANCEL_POLL_INTERVAL);
+            }
         }
     };
 
     if let Some(handle) = stderr_handle {
         let _ = handle.join();
     }
-    drain_stderr_lines(engine, &rx, &mut progress_ticks, &mut error_lines, on_event);
+    drain_stderr_lines(
+        engine,
+        &rx,
+        &mut ff_progress,
+        &mut error_lines,
+        &mut fallback_lines,
+        on_event,
+    );
 
     if !status.success() {
-        let joined: Vec<String> = error_lines.into_iter().collect();
+        let chosen = if error_lines.is_empty() {
+            fallback_lines
+        } else {
+            error_lines
+        };
+        let joined: Vec<String> = chosen.into_iter().collect();
         let detail = if joined.is_empty() {
             format!("{} exited with status {status}", exe.display())
         } else {
@@ -712,27 +1109,95 @@ fn run_cli_process(
     Ok(())
 }
 
+fn push_bounded_line(lines: &mut VecDeque<String>, line: String) {
+    if lines.len() >= MAX_STDERR_LINES {
+        lines.pop_front();
+    }
+    lines.push_back(line);
+}
+
 fn drain_stderr_lines(
     engine: EngineId,
     rx: &mpsc::Receiver<String>,
-    progress_ticks: &mut u32,
+    ff_progress: &mut FfmpegProgressState,
     error_lines: &mut VecDeque<String>,
+    fallback_lines: &mut VecDeque<String>,
     on_event: &dyn Fn(RouterEvent),
 ) {
     while let Ok(line) = rx.try_recv() {
-        if engine == EngineId::Ffmpeg && is_ffmpeg_progress_kv(&line) {
-            if line == "progress=continue" {
-                *progress_ticks = progress_ticks.saturating_add(1);
-                let frac = 0.15 + 0.75 * (1.0 - 1.0 / (1.0 + *progress_ticks as f32 * 0.15));
-                on_event(RouterEvent::ConversionProgress(frac.min(0.92)));
+        if engine == EngineId::Ffmpeg {
+            if let Some(frac) = ff_progress.feed_line(&line) {
+                on_event(RouterEvent::ConversionProgress(frac));
+            }
+            if is_ffmpeg_progress_kv(&line) || line.trim().is_empty() {
+                continue;
+            }
+            if is_ffmpeg_error_line(&line) {
+                push_bounded_line(error_lines, line);
+            } else if !is_ffmpeg_non_error_tagged_line(&line) {
+                push_bounded_line(fallback_lines, line);
             }
         } else if !line.trim().is_empty() {
-            if error_lines.len() >= MAX_STDERR_LINES {
-                error_lines.pop_front();
-            }
-            error_lines.push_back(line);
+            push_bounded_line(error_lines, line);
         }
     }
+}
+
+fn is_ffmpeg_error_line(line: &str) -> bool {
+    line.contains("[error]") || line.contains("[fatal]") || line.contains("[panic]")
+}
+
+fn is_ffmpeg_non_error_tagged_line(line: &str) -> bool {
+    line.contains("[info]")
+        || line.contains("[verbose]")
+        || line.contains("[debug]")
+        || line.contains("[trace]")
+        || line.contains("[warning]")
+}
+
+fn parse_ffmpeg_duration_us(line: &str) -> Option<u64> {
+    let idx = line.find("Duration: ")?;
+    let rest = &line[idx + "Duration: ".len()..];
+    let token = rest.split(',').next()?.trim();
+    if token.eq_ignore_ascii_case("N/A") {
+        return None;
+    }
+    parse_hms_to_us(token)
+}
+
+fn parse_ffmpeg_time_us(raw: &str) -> Option<u64> {
+    let v = raw.trim().parse::<i64>().ok()?;
+    (v >= 0).then_some(v as u64)
+}
+
+fn parse_hms_to_us(raw: &str) -> Option<u64> {
+    let mut parts = raw.split(':');
+    let hours: u64 = parts.next()?.trim().parse().ok()?;
+    let mins: u64 = parts.next()?.trim().parse().ok()?;
+    let sec_part = parts.next()?.trim();
+    if parts.next().is_some() {
+        return None;
+    }
+    let (secs_str, frac_str) = match sec_part.split_once('.') {
+        Some((s, f)) => (s, f),
+        None => (sec_part, ""),
+    };
+    let secs: u64 = secs_str.parse().ok()?;
+    let mut frac_us: u64 = 0;
+    let mut scale: u64 = 100_000;
+    for b in frac_str.bytes().take(6) {
+        if !b.is_ascii_digit() {
+            return None;
+        }
+        frac_us += u64::from(b - b'0') * scale;
+        scale /= 10;
+    }
+    hours
+        .checked_mul(3600)?
+        .checked_add(mins.checked_mul(60)?)?
+        .checked_add(secs)?
+        .checked_mul(1_000_000)?
+        .checked_add(frac_us)
 }
 
 fn is_ffmpeg_progress_kv(line: &str) -> bool {
@@ -908,14 +1373,22 @@ fn encode_rendered_image(
             WebPEncoder::new_lossless(&mut writer).write_image(buf, w, h, ct)
         })?,
         Format::Png => write_rgb_or_rgba(img, |buf, w, h, ct| {
-            PngEncoder::new(&mut writer).write_image(buf, w, h, ct)
+            PngEncoder::new_with_quality(&mut writer, PngCompression::Fast, PngFilter::Sub)
+                .write_image(buf, w, h, ct)
         })?,
         Format::Jpg => {
-            let rgb = flatten_alpha_on_white(img);
-            let (w, h) = rgb.dimensions();
-            JpegEncoder::new_with_quality(&mut writer, image_quality)
-                .write_image(rgb.as_raw(), w, h, ExtendedColorType::Rgb8)
-                .map_err(image_encode_err)?;
+            if let Some(rgb) = img.as_rgb8() {
+                let (w, h) = rgb.dimensions();
+                JpegEncoder::new_with_quality(&mut writer, image_quality)
+                    .write_image(rgb.as_raw(), w, h, ExtendedColorType::Rgb8)
+                    .map_err(image_encode_err)?;
+            } else {
+                let rgb = flatten_alpha_on_white(img);
+                let (w, h) = rgb.dimensions();
+                JpegEncoder::new_with_quality(&mut writer, image_quality)
+                    .write_image(rgb.as_raw(), w, h, ExtendedColorType::Rgb8)
+                    .map_err(image_encode_err)?;
+            }
         }
         other => {
             return Err(ConversionError::UnsupportedConversion {
@@ -942,9 +1415,17 @@ fn write_rgb_or_rgba(
             | ColorType::Rgba32F
     );
     if has_alpha {
-        let rgba = img.to_rgba8();
-        let (w, h) = rgba.dimensions();
-        encode(rgba.as_raw(), w, h, ExtendedColorType::Rgba8).map_err(image_encode_err)
+        if let Some(rgba) = img.as_rgba8() {
+            let (w, h) = rgba.dimensions();
+            encode(rgba.as_raw(), w, h, ExtendedColorType::Rgba8).map_err(image_encode_err)
+        } else {
+            let rgba = img.to_rgba8();
+            let (w, h) = rgba.dimensions();
+            encode(rgba.as_raw(), w, h, ExtendedColorType::Rgba8).map_err(image_encode_err)
+        }
+    } else if let Some(rgb) = img.as_rgb8() {
+        let (w, h) = rgb.dimensions();
+        encode(rgb.as_raw(), w, h, ExtendedColorType::Rgb8).map_err(image_encode_err)
     } else {
         let rgb = img.to_rgb8();
         let (w, h) = rgb.dimensions();
@@ -1081,6 +1562,164 @@ mod tests {
         assert!(!is_ffmpeg_progress_kv(
             "Invalid data found when processing input"
         ));
+    }
+
+    #[test]
+    fn ffmpeg_progress_state_computes_real_duration_fraction_and_indeterminate_fallback() {
+        let mut state = FfmpegProgressState::default();
+        assert_eq!(
+            state.feed_line("[info]   Duration: 00:00:10.00, start: 0.000000, bitrate: 1500 kb/s"),
+            None
+        );
+        assert_eq!(state.duration_us, Some(10_000_000));
+
+        assert_eq!(state.feed_line("out_time_us=2500000"), None);
+        let f1 = state.feed_line("progress=continue").unwrap();
+        assert!((f1 - 0.25).abs() < 1e-4, "expected 0.25, got {f1}");
+
+        // Out-of-order lower timestamp must never regress progress.
+        assert_eq!(state.feed_line("out_time_us=2000000"), None);
+        let f2 = state.feed_line("progress=continue").unwrap();
+        assert!((f2 - 0.25).abs() < 1e-4, "expected monotonic 0.25, got {f2}");
+
+        assert_eq!(state.feed_line("out_time_us=10500000"), None);
+        let f3 = state.feed_line("progress=continue").unwrap();
+        assert!((f3 - 0.99).abs() < 1e-4, "expected capped 0.99, got {f3}");
+
+        let f_end = state.feed_line("progress=end").unwrap();
+        assert!((f_end - 0.99).abs() < 1e-4);
+
+        // Unknown duration produces indeterminate (NaN) instead of fake percentages.
+        let mut unknown = FfmpegProgressState::default();
+        unknown.feed_line("[info]   Duration: N/A, start: 0.000000");
+        unknown.feed_line("out_time_us=500000");
+        assert!(unknown.feed_line("progress=continue").unwrap().is_nan());
+    }
+
+    #[test]
+    fn ffprobe_stream_parser_and_direct_remux_selection_work() {
+        let replay = parse_ffprobe_streams(
+            "[STREAM]\ncodec_name=av1\ncodec_type=video\nTAG:language=und\n[/STREAM]\n[STREAM]\ncodec_name=aac\ncodec_type=audio\nTAG:language=und\n[/STREAM]\n[STREAM]\ncodec_name=mp3\ncodec_type=audio\nTAG:language=und\n[/STREAM]\n",
+        );
+        assert_eq!(replay.video_codec.as_deref(), Some("av1"));
+        assert_eq!(replay.audio_streams.len(), 2);
+        assert_eq!(
+            decide_audio_strategy(&replay.audio_streams),
+            AudioStrategy::MixAll { count: 2 }
+        );
+
+        let dual_lang = parse_ffprobe_streams(
+            "[STREAM]\ncodec_name=h264\ncodec_type=video\n[/STREAM]\n[STREAM]\ncodec_name=aac\ncodec_type=audio\nTAG:language=eng\n[/STREAM]\n[STREAM]\ncodec_name=aac\ncodec_type=audio\nTAG:language=tur\n[/STREAM]\n",
+        );
+        assert_eq!(
+            decide_audio_strategy(&dual_lang.audio_streams),
+            AudioStrategy::PreserveSeparate
+        );
+
+        let quality = QualityPresets::default();
+
+        // Untyped multi-track MP4 -> MKV keeps lossless video copy AND mixes both audio tracks.
+        let remux_mkv_mix = try_build_ffmpeg_remux_args(
+            Format::Mp4,
+            1024,
+            Some(&replay),
+            AudioStrategy::MixAll { count: 2 },
+            Path::new("clip.mp4"),
+            Path::new("clip.mkv"),
+            Format::Mkv,
+            &quality,
+        )
+        .expect("MP4 -> MKV should use video stream-copy remux");
+        assert!(remux_mkv_mix.contains(&OsString::from("-c:v")));
+        assert!(remux_mkv_mix.contains(&OsString::from("copy")));
+        assert!(remux_mkv_mix.contains(&OsString::from("-filter_complex")));
+        assert!(remux_mkv_mix.contains(&OsString::from("[aout]")));
+        assert!(remux_mkv_mix.contains(&OsString::from("aac")));
+
+        // Dual-language MP4 -> MKV preserves separate tracks with full copy.
+        let remux_mkv_sep = try_build_ffmpeg_remux_args(
+            Format::Mp4,
+            1024,
+            Some(&dual_lang),
+            AudioStrategy::PreserveSeparate,
+            Path::new("movie.mp4"),
+            Path::new("movie.mkv"),
+            Format::Mkv,
+            &quality,
+        )
+        .expect("MP4 -> MKV dual-lang should use direct remux");
+        assert!(remux_mkv_sep.contains(&OsString::from("0:a?")));
+        assert!(!remux_mkv_sep.contains(&OsString::from("-filter_complex")));
+
+        let remux_mov = try_build_ffmpeg_remux_args(
+            Format::Mov,
+            1024,
+            None,
+            AudioStrategy::Default,
+            Path::new("clip.mov"),
+            Path::new("clip.mp4"),
+            Format::Mp4,
+            &quality,
+        )
+        .expect("MOV -> MP4 should use direct remux");
+        assert!(remux_mov.contains(&OsString::from("+faststart")));
+
+        // WebM -> MP4 must transcode for universal playback, never blind copy.
+        assert!(try_build_ffmpeg_remux_args(
+            Format::Webm,
+            50 * 1024 * 1024,
+            None,
+            AudioStrategy::Default,
+            Path::new("clip.webm"),
+            Path::new("clip.mp4"),
+            Format::Mp4,
+            &quality,
+        )
+        .is_none());
+
+        // Transcode args (MP3, M4A, AVI) apply amix for untyped multi-track and preserve/default for dual-lang.
+        for audio_target in [Format::Mp3, Format::M4a] {
+            let mixed = build_ffmpeg_args_with_audio(
+                Path::new("clip.mp4"),
+                Path::new("clip.out"),
+                audio_target,
+                &quality,
+                AudioStrategy::MixAll { count: 2 },
+            );
+            assert!(mixed.contains(&OsString::from("-filter_complex")));
+            assert!(mixed.contains(&OsString::from("[aout]")));
+
+            let sep = build_ffmpeg_args_with_audio(
+                Path::new("movie.mp4"),
+                Path::new("movie.out"),
+                audio_target,
+                &quality,
+                AudioStrategy::PreserveSeparate,
+            );
+            assert!(!sep.contains(&OsString::from("-filter_complex")));
+            assert!(sep.contains(&OsString::from("0:a:0")));
+        }
+
+        let avi_mixed = build_ffmpeg_args_with_audio(
+            Path::new("clip.mp4"),
+            Path::new("clip.avi"),
+            Format::Avi,
+            &quality,
+            AudioStrategy::MixAll { count: 2 },
+        );
+        assert!(avi_mixed.contains(&OsString::from("-filter_complex")));
+        assert!(avi_mixed.contains(&OsString::from("0:v:0")));
+        assert!(avi_mixed.contains(&OsString::from("[aout]")));
+
+        let avi_sep = build_ffmpeg_args_with_audio(
+            Path::new("movie.mp4"),
+            Path::new("movie.avi"),
+            Format::Avi,
+            &quality,
+            AudioStrategy::PreserveSeparate,
+        );
+        assert!(!avi_sep.contains(&OsString::from("-filter_complex")));
+        assert!(avi_sep.contains(&OsString::from("0:a?")));
     }
 
     #[test]

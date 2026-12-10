@@ -238,9 +238,9 @@ fn cli_args_preserve_unicode_and_spaces_and_isolate_libreoffice_profile() {
 
     let video_dst = Path::new(r"C:\Users\Şükrü\My Clips & (2026)\.qc-tmp-10-1.mp4");
     for (preset, expected_name) in [
-        (VideoPreset::Fast, "fast"),
-        (VideoPreset::Balanced, "medium"),
-        (VideoPreset::High, "slow"),
+        (VideoPreset::Fast, "veryfast"),
+        (VideoPreset::Balanced, "fast"),
+        (VideoPreset::High, "medium"),
     ] {
         let q = QualityPresets {
             video_preset: preset,
@@ -254,6 +254,11 @@ fn cli_args_preserve_unicode_and_spaces_and_isolate_libreoffice_profile() {
         assert_eq!(args[pos + 1], OsString::from(expected_name));
         assert!(args.contains(&OsString::from("-crf")));
     }
+
+    let webm_dst = Path::new(r"C:\Users\Şükrü\My Clips & (2026)\.qc-tmp-10-1.webm");
+    let webm_args = build_ffmpeg_args(unicode_src, webm_dst, Format::Webm, &quality);
+    assert!(webm_args.contains(&OsString::from("-row-mt")));
+    assert!(webm_args.contains(&OsString::from("1")));
 
     let doc_src = Path::new(r"C:\Users\Şükrü\My Docs & (2026)\report #1.docx");
     let out_dir = Path::new(r"C:\Temp\qc out dir");

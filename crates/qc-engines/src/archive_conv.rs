@@ -232,7 +232,7 @@ fn read_archive_members(
 ) -> Result<Vec<ArchiveMember>, ConversionError> {
     match src {
         Format::Zip => read_zip_members(source_path, store, cancel, on_progress),
-        Format::SevenZ => read_sevenz_members(source_path, store, cancel),
+        Format::SevenZ => read_sevenz_members(source_path, store, cancel, on_progress),
         Format::Tar => {
             let file = File::open(source_path)?;
             if file.metadata()?.len() == 0 {
@@ -240,7 +240,7 @@ fn read_archive_members(
             }
             read_tar_members(BufReader::new(file), store, cancel)
         }
-        Format::TarGz => read_gz_or_tar_gz_members(source_path, store, cancel),
+        Format::TarGz => read_gz_or_tar_gz_members(source_path, store, cancel, on_progress),
         other => Err(ConversionError::UnsupportedConversion {
             src: other,
             dst: Format::Zip,
@@ -305,16 +305,20 @@ fn read_sevenz_members(
     source_path: &Path,
     store: &mut MemberStore,
     cancel: &AtomicBool,
+    on_progress: &dyn Fn(f32),
 ) -> Result<Vec<ArchiveMember>, ConversionError> {
     let file = File::open(source_path)?;
     let len = file.metadata()?.len();
     let mut reader = SevenZReader::new(BufReader::new(file), len, Password::empty())
         .map_err(|e| ConversionError::InvalidInput(format!("invalid 7Z archive: {e}")))?;
 
-    let mut members = Vec::new();
+    let total = reader.archive().files.len();
+    let mut processed = 0usize;
+    let mut members = Vec::with_capacity(total);
     let mut stored_err: Option<ConversionError> = None;
 
     let res = reader.for_each_entries(|entry: &SevenZArchiveEntry, entry_reader| {
+        processed += 1;
         if cancel.load(Ordering::Relaxed) {
             stored_err = Some(ConversionError::Cancelled);
             return Ok(false);
@@ -349,6 +353,9 @@ fn read_sevenz_members(
                     return Ok(false);
                 }
             }
+        }
+        if total > 0 {
+            on_progress(0.05 + 0.45 * (processed.min(total) as f32 / total as f32));
         }
         Ok(true)
     });
@@ -412,8 +419,10 @@ fn read_gz_or_tar_gz_members(
     source_path: &Path,
     store: &mut MemberStore,
     cancel: &AtomicBool,
+    on_progress: &dyn Fn(f32),
 ) -> Result<Vec<ArchiveMember>, ConversionError> {
     let file = File::open(source_path)?;
+    let compressed_len = file.metadata()?.len().max(1);
     let mut decoder = GzDecoder::new(BufReader::new(file));
     let mut spooled = tempfile::tempfile()?;
 
@@ -429,6 +438,10 @@ fn read_gz_or_tar_gz_members(
         }
         spooled.write_all(&buf[..n])?;
         total_len += n as u64;
+        if let Ok(pos) = decoder.get_mut().stream_position() {
+            let ratio = (pos as f32 / compressed_len as f32).clamp(0.0, 1.0);
+            on_progress(0.05 + 0.35 * ratio);
+        }
     }
     spooled.flush()?;
     spooled.seek(SeekFrom::Start(0))?;

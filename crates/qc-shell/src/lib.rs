@@ -9,7 +9,7 @@ pub use batch::{aggregate_invocation, max_parallelism_for, run_batch, BatchConfi
 pub use notify::{
     ensure_notification_icon_at, ensure_notification_icon_file, notification_icon_path,
     NotificationPolicy, Notifier, ToastKind, TrayAction, TrayHandle, WindowsToastNotifier,
-    APP_USER_MODEL_ID, SHORT_JOB_THRESHOLD_MS,
+    APP_USER_MODEL_ID, PROGRESS_TOAST_THRESHOLD_MS, SHORT_JOB_THRESHOLD_MS,
 };
 pub use reg_menu::{
     RegistryMenuManager, ShellError, PRODUCTION_AUMID_SUBKEY, PRODUCTION_ROOT_SUBKEY, VERB_NAME,

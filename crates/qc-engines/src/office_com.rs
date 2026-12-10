@@ -316,7 +316,7 @@ impl Converter for Tier2OfficeConverter {
             )));
         }
 
-        on_progress(0.1);
+        on_progress(f32::NAN);
         let staged = AtomicOutputFile::new_near(&abs_src, job.target.extension())?;
         let spec = build_office_command(app, &abs_src, staged.temp_path(), job.target);
 
@@ -337,7 +337,7 @@ impl Converter for Tier2OfficeConverter {
                 detail: format!("failed to launch {}: {e}", spec.program.display()),
             })?;
 
-        on_progress(0.35);
+        let mut poll_ticks: u32 = 0;
         let status = loop {
             if cancel.load(Ordering::Relaxed) {
                 let _ = child.kill();
@@ -346,7 +346,13 @@ impl Converter for Tier2OfficeConverter {
             }
             match child.try_wait()? {
                 Some(status) => break status,
-                None => std::thread::sleep(CANCEL_POLL_INTERVAL),
+                None => {
+                    poll_ticks = poll_ticks.saturating_add(1);
+                    if poll_ticks.is_multiple_of(5) {
+                        on_progress(f32::NAN);
+                    }
+                    std::thread::sleep(CANCEL_POLL_INTERVAL);
+                }
             }
         };
 

@@ -15,7 +15,7 @@
 
 Right-click any file in File Explorer, pick **Convert to ▸ `<format>`**, and get the converted file right beside the original — **zero console flash, silent by default, no taskbar clutter, and your files never leave your PC.**
 
-[**⬇ Download Installer (`v0.2.1`)**](https://github.com/overflowd/QuickConvert/releases/latest) · [**📦 Portable ZIP**](https://github.com/overflowd/QuickConvert/releases/latest) · [**⚙️ Supported Formats**](#supported-formats)
+[**⬇ Download Installer (`v0.2.2`)**](https://github.com/overflowd/QuickConvert/releases/latest) · [**📦 Portable ZIP**](https://github.com/overflowd/QuickConvert/releases/latest) · [**⚙️ Supported Formats**](#supported-formats)
 
 </div>
 
@@ -101,13 +101,13 @@ Open **QuickConvert** from the Start Menu, from **Settings...** inside the conte
 ## 📥 Installation & Portable Usage
 
 ### Per-User Windows Installer *(Recommended)*
-Download **`QuickConvert-Setup-0.2.1-x64.exe`** from the [**Latest Release**](https://github.com/overflowd/QuickConvert/releases/latest):
+Download **`QuickConvert-Setup-0.2.2-x64.exe`** from the [**Latest Release**](https://github.com/overflowd/QuickConvert/releases/latest):
 - **No UAC / Administrator prompt** (`PrivilegesRequired=lowest`).
 - Installs to `%LocalAppData%\QuickConvert\` and registers `HKCU` context menu entries automatically.
 - Uninstalling cleans up all `HKCU` Registry entries and optionally asks whether to delete cached engines & settings.
 
 ### Portable ZIP & CLI Usage
-Extract **`QuickConvert-0.2.1-win64-portable.zip`** anywhere and manage context menu registration per user:
+Extract **`QuickConvert-0.2.2-win64-portable.zip`** anywhere and manage context menu registration per user:
 
 ```powershell
 # Register classic context menu entries under HKCU

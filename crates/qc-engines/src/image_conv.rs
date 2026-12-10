@@ -5,7 +5,7 @@ use image::codecs::bmp::BmpEncoder;
 use image::codecs::gif::{GifDecoder, GifEncoder};
 use image::codecs::ico::IcoEncoder;
 use image::codecs::jpeg::JpegEncoder;
-use image::codecs::png::PngEncoder;
+use image::codecs::png::{CompressionType as PngCompression, FilterType as PngFilter, PngEncoder};
 use image::codecs::tiff::TiffEncoder as ImageTiffEncoder;
 use image::codecs::webp::WebPEncoder;
 use image::{
@@ -60,7 +60,7 @@ impl Converter for Tier1ImageConverter {
 
         let bytes = std::fs::read(&job.source)?;
         check_cancelled(cancel)?;
-        on_progress(0.1);
+        on_progress(f32::NAN);
 
         let frames = decode_frames(src, &job.source, &bytes, cancel)?;
         if frames.is_empty() {
@@ -399,21 +399,52 @@ fn encode_image_to_file(
 
     match target {
         Format::Jpg => {
-            let rgb = flatten_alpha_on_white(img);
-            let (w, h) = rgb.dimensions();
-            JpegEncoder::new_with_quality(&mut writer, quality)
-                .write_image(rgb.as_raw(), w, h, ExtendedColorType::Rgb8)
-                .map_err(encode_err)?;
+            if !has_alpha(img.color()) {
+                if let Some(rgb) = img.as_rgb8() {
+                    let (w, h) = rgb.dimensions();
+                    JpegEncoder::new_with_quality(&mut writer, quality)
+                        .write_image(rgb.as_raw(), w, h, ExtendedColorType::Rgb8)
+                        .map_err(encode_err)?;
+                } else {
+                    let rgb = img.to_rgb8();
+                    let (w, h) = rgb.dimensions();
+                    JpegEncoder::new_with_quality(&mut writer, quality)
+                        .write_image(rgb.as_raw(), w, h, ExtendedColorType::Rgb8)
+                        .map_err(encode_err)?;
+                }
+            } else {
+                let rgb = flatten_alpha_on_white(img);
+                let (w, h) = rgb.dimensions();
+                JpegEncoder::new_with_quality(&mut writer, quality)
+                    .write_image(rgb.as_raw(), w, h, ExtendedColorType::Rgb8)
+                    .map_err(encode_err)?;
+            }
         }
         Format::Bmp => {
-            let rgb = flatten_alpha_on_white(img);
-            let (w, h) = rgb.dimensions();
-            BmpEncoder::new(&mut writer)
-                .write_image(rgb.as_raw(), w, h, ExtendedColorType::Rgb8)
-                .map_err(encode_err)?;
+            if !has_alpha(img.color()) {
+                if let Some(rgb) = img.as_rgb8() {
+                    let (w, h) = rgb.dimensions();
+                    BmpEncoder::new(&mut writer)
+                        .write_image(rgb.as_raw(), w, h, ExtendedColorType::Rgb8)
+                        .map_err(encode_err)?;
+                } else {
+                    let rgb = img.to_rgb8();
+                    let (w, h) = rgb.dimensions();
+                    BmpEncoder::new(&mut writer)
+                        .write_image(rgb.as_raw(), w, h, ExtendedColorType::Rgb8)
+                        .map_err(encode_err)?;
+                }
+            } else {
+                let rgb = flatten_alpha_on_white(img);
+                let (w, h) = rgb.dimensions();
+                BmpEncoder::new(&mut writer)
+                    .write_image(rgb.as_raw(), w, h, ExtendedColorType::Rgb8)
+                    .map_err(encode_err)?;
+            }
         }
         Format::Png => write_rgb_or_rgba(img, |buf, w, h, ct| {
-            PngEncoder::new(&mut writer).write_image(buf, w, h, ct)
+            PngEncoder::new_with_quality(&mut writer, PngCompression::Fast, PngFilter::Sub)
+                .write_image(buf, w, h, ct)
         })?,
         Format::Webp => write_rgb_or_rgba(img, |buf, w, h, ct| {
             WebPEncoder::new_lossless(&mut writer).write_image(buf, w, h, ct)
@@ -445,7 +476,7 @@ fn encode_image_to_file(
                 .map_err(encode_err)?;
         }
         Format::Avif => write_rgb_or_rgba(img, |buf, w, h, ct| {
-            AvifEncoder::new_with_speed_quality(&mut writer, 6, quality).write_image(buf, w, h, ct)
+            AvifEncoder::new_with_speed_quality(&mut writer, 8, quality).write_image(buf, w, h, ct)
         })?,
         other => {
             return Err(ConversionError::UnsupportedConversion {
@@ -464,9 +495,17 @@ fn write_rgb_or_rgba(
     encode: impl FnOnce(&[u8], u32, u32, ExtendedColorType) -> image::ImageResult<()>,
 ) -> Result<(), ConversionError> {
     if has_alpha(img.color()) {
-        let rgba = img.to_rgba8();
-        let (w, h) = rgba.dimensions();
-        encode(rgba.as_raw(), w, h, ExtendedColorType::Rgba8).map_err(encode_err)
+        if let Some(rgba) = img.as_rgba8() {
+            let (w, h) = rgba.dimensions();
+            encode(rgba.as_raw(), w, h, ExtendedColorType::Rgba8).map_err(encode_err)
+        } else {
+            let rgba = img.to_rgba8();
+            let (w, h) = rgba.dimensions();
+            encode(rgba.as_raw(), w, h, ExtendedColorType::Rgba8).map_err(encode_err)
+        }
+    } else if let Some(rgb) = img.as_rgb8() {
+        let (w, h) = rgb.dimensions();
+        encode(rgb.as_raw(), w, h, ExtendedColorType::Rgb8).map_err(encode_err)
     } else {
         let rgb = img.to_rgb8();
         let (w, h) = rgb.dimensions();
@@ -585,22 +624,29 @@ fn write_pdf_output(
 
     for (idx, img) in frames.iter().enumerate() {
         check_cancelled(cancel)?;
-        let rgba = img.to_rgba8();
-        let (w, h) = rgba.dimensions();
-        let pixel_count = (w as usize) * (h as usize);
-        let mut rgb_bytes = Vec::with_capacity(pixel_count * 3);
-        let mut alpha_bytes = Vec::with_capacity(pixel_count);
-        let mut needs_smask = false;
+        let (w, h, rgb_bytes, alpha_bytes, needs_smask) = if !has_alpha(img.color()) {
+            let rgb = img.to_rgb8();
+            let (w, h) = rgb.dimensions();
+            (w, h, rgb.into_raw(), Vec::new(), false)
+        } else {
+            let rgba = img.to_rgba8();
+            let (w, h) = rgba.dimensions();
+            let pixel_count = (w as usize) * (h as usize);
+            let mut rgb_bytes = Vec::with_capacity(pixel_count * 3);
+            let mut alpha_bytes = Vec::with_capacity(pixel_count);
+            let mut needs_smask = false;
 
-        for px in rgba.pixels() {
-            rgb_bytes.push(px[0]);
-            rgb_bytes.push(px[1]);
-            rgb_bytes.push(px[2]);
-            alpha_bytes.push(px[3]);
-            if px[3] < 255 {
-                needs_smask = true;
+            for px in rgba.pixels() {
+                rgb_bytes.push(px[0]);
+                rgb_bytes.push(px[1]);
+                rgb_bytes.push(px[2]);
+                alpha_bytes.push(px[3]);
+                if px[3] < 255 {
+                    needs_smask = true;
+                }
             }
-        }
+            (w, h, rgb_bytes, alpha_bytes, needs_smask)
+        };
 
         let mut img_dict = dictionary! {
             "Type" => "XObject",
