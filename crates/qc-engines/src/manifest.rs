@@ -1,12 +1,15 @@
 //! Tier 3 downloadable engine manifest, SHA-256 verification, and local cache management.
 
+use crate::cli_engines::CREATE_NO_WINDOW;
 use qc_core::converter::EngineId;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
 use std::io::{self, BufReader, BufWriter, Read, Write};
+use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
@@ -220,11 +223,12 @@ impl EngineManager {
             .ok_or(EngineDownloadError::UnknownEngine(id))?;
 
         let exe_rel_path = validate_spec(&spec)?;
+        let pkg_kind = PackageKind::from_url(&spec.url);
         let slug = engine_slug(id);
         std::fs::create_dir_all(&self.cache_root)?;
 
         let (dl_guard, dl_file) =
-            TempFileGuard::new_in(&self.cache_root, &format!(".dl-{slug}"), "tmp")?;
+            TempFileGuard::new_in(&self.cache_root, &format!(".dl-{slug}"), pkg_kind.ext())?;
         let actual_sha256 = download_and_hash(
             &spec,
             dl_file,
@@ -247,7 +251,13 @@ impl EngineManager {
 
         let mut staging_guard =
             TempDirGuard::new_in(&self.cache_root, &format!(".extract-{slug}"))?;
-        extract_verified_zip(dl_guard.path(), staging_guard.path(), cancel, on_progress)?;
+        extract_verified_package(
+            pkg_kind,
+            dl_guard.path(),
+            staging_guard.path(),
+            cancel,
+            on_progress,
+        )?;
         drop(dl_guard);
 
         check_cancelled(cancel)?;
@@ -431,6 +441,182 @@ fn download_and_hash(
 
     writer.flush()?;
     Ok(hex::encode(hasher.finalize()))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PackageKind {
+    Zip,
+    SevenZ,
+    Msi,
+}
+
+impl PackageKind {
+    fn from_url(url: &str) -> Self {
+        let base = url.split(['?', '#']).next().unwrap_or(url);
+        let lower = base.to_ascii_lowercase();
+        if lower.ends_with(".7z") {
+            Self::SevenZ
+        } else if lower.ends_with(".msi") {
+            Self::Msi
+        } else {
+            Self::Zip
+        }
+    }
+
+    fn ext(self) -> &'static str {
+        match self {
+            Self::Zip => "zip",
+            Self::SevenZ => "7z",
+            Self::Msi => "msi",
+        }
+    }
+}
+
+fn system32_exe(name: &str) -> PathBuf {
+    let root = std::env::var_os("SystemRoot")
+        .or_else(|| std::env::var_os("WINDIR"))
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
+    root.join("System32").join(name)
+}
+
+fn run_hidden_with_cancel(
+    mut cmd: Command,
+    cancel: &AtomicBool,
+    label: &str,
+) -> Result<(), EngineDownloadError> {
+    let mut child = cmd
+        .creation_flags(CREATE_NO_WINDOW)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| EngineDownloadError::InvalidArchive(format!("failed to start {label}: {e}")))?;
+
+    loop {
+        if cancel.load(Ordering::Relaxed) {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(EngineDownloadError::Cancelled);
+        }
+        match child.try_wait()? {
+            Some(status) => {
+                if status.success() {
+                    return Ok(());
+                }
+                let mut err_msg = String::new();
+                if let Some(stderr) = child.stderr.take() {
+                    let _ = stderr.take(4096).read_to_string(&mut err_msg);
+                }
+                let detail = err_msg.trim();
+                return Err(EngineDownloadError::InvalidArchive(if detail.is_empty() {
+                    format!("{label} exited with {status}")
+                } else {
+                    format!("{label} failed ({status}): {detail}")
+                }));
+            }
+            None => std::thread::sleep(Duration::from_millis(50)),
+        }
+    }
+}
+
+fn extract_verified_package(
+    kind: PackageKind,
+    archive_path: &Path,
+    staging_dir: &Path,
+    cancel: &AtomicBool,
+    on_progress: &dyn Fn(f32),
+) -> Result<(), EngineDownloadError> {
+    match kind {
+        PackageKind::Zip => extract_verified_zip(archive_path, staging_dir, cancel, on_progress),
+        PackageKind::SevenZ => {
+            extract_verified_7z(archive_path, staging_dir, cancel, on_progress)
+        }
+        PackageKind::Msi => extract_verified_msi(archive_path, staging_dir, cancel, on_progress),
+    }
+}
+
+fn extract_verified_7z(
+    archive_path: &Path,
+    staging_dir: &Path,
+    cancel: &AtomicBool,
+    on_progress: &dyn Fn(f32),
+) -> Result<(), EngineDownloadError> {
+    check_cancelled(cancel)?;
+    let tar_exe = system32_exe("tar.exe");
+
+    // Pre-validate every member path via `tar -tf` before extracting to block traversal/ADS vectors.
+    let list_out = Command::new(&tar_exe)
+        .arg("-tf")
+        .arg(archive_path)
+        .creation_flags(CREATE_NO_WINDOW)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .map_err(|e| {
+            EngineDownloadError::InvalidArchive(format!("failed to inspect 7z archive: {e}"))
+        })?;
+    if !list_out.status.success() {
+        let stderr = String::from_utf8_lossy(&list_out.stderr);
+        return Err(EngineDownloadError::InvalidArchive(format!(
+            "corrupt 7z archive: {}",
+            stderr.trim()
+        )));
+    }
+    let listing = String::from_utf8_lossy(&list_out.stdout);
+    for line in listing.lines() {
+        let entry = line.trim_end_matches('\r');
+        sanitize_relative_archive_path(entry).map_err(EngineDownloadError::InvalidArchive)?;
+    }
+
+    on_progress(0.88);
+    let mut extract = Command::new(&tar_exe);
+    extract
+        .arg("-xf")
+        .arg(archive_path)
+        .arg("-C")
+        .arg(staging_dir);
+    run_hidden_with_cancel(extract, cancel, "tar.exe")?;
+    on_progress(0.98);
+    Ok(())
+}
+
+fn extract_verified_msi(
+    msi_path: &Path,
+    staging_dir: &Path,
+    cancel: &AtomicBool,
+    on_progress: &dyn Fn(f32),
+) -> Result<(), EngineDownloadError> {
+    check_cancelled(cancel)?;
+    let abs_msi = std::path::absolute(msi_path)?;
+    let abs_staging = std::path::absolute(staging_dir)?;
+    let msiexec = system32_exe("msiexec.exe");
+
+    on_progress(0.88);
+    let mut target_arg = std::ffi::OsString::from("TARGETDIR=");
+    target_arg.push(abs_staging.as_os_str());
+    let mut cmd = Command::new(&msiexec);
+    cmd.arg("/a").arg(&abs_msi).arg("/qn").arg(target_arg);
+    run_hidden_with_cancel(cmd, cancel, "msiexec.exe")?;
+
+    // Remove the redundant MSI copy that `msiexec /a` places at the root of TARGETDIR.
+    if let Ok(entries) = std::fs::read_dir(&abs_staging) {
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if p.is_file()
+                && p.extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|e| e.eq_ignore_ascii_case("msi"))
+            {
+                let _ = std::fs::remove_file(p);
+            }
+        }
+    }
+
+    on_progress(0.98);
+    Ok(())
 }
 
 fn extract_verified_zip(
@@ -779,5 +965,53 @@ mod tests {
     fn default_cache_root_points_to_quickconvert_engines() {
         let root = EngineManager::default_cache_root();
         assert!(root.ends_with(Path::new("QuickConvert").join("engines")));
+    }
+
+    #[test]
+    fn package_kind_and_7z_extraction_work_cleanly() {
+        assert_eq!(
+            PackageKind::from_url("https://example.com/a.7z?download=1"),
+            PackageKind::SevenZ
+        );
+        assert_eq!(
+            PackageKind::from_url("https://example.com/LibreOffice.MSI"),
+            PackageKind::Msi
+        );
+        assert_eq!(
+            PackageKind::from_url("https://example.com/poppler.zip"),
+            PackageKind::Zip
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let src_dir = dir.path().join("src");
+        std::fs::create_dir_all(src_dir.join("bin")).unwrap();
+        std::fs::write(src_dir.join("bin").join("tool.exe"), b"fake-7z-exe").unwrap();
+
+        let archive_7z = dir.path().join("pkg.7z");
+        let status = Command::new(system32_exe("tar.exe"))
+            .args(["-a", "-cf"])
+            .arg(&archive_7z)
+            .arg("-C")
+            .arg(&src_dir)
+            .arg(".")
+            .creation_flags(CREATE_NO_WINDOW)
+            .status()
+            .unwrap();
+        assert!(status.success(), "tar.exe should create test 7z archive");
+
+        let out_dir = dir.path().join("out");
+        std::fs::create_dir_all(&out_dir).unwrap();
+        let cancel = AtomicBool::new(false);
+        extract_verified_7z(&archive_7z, &out_dir, &cancel, &|_| {}).unwrap();
+        assert_eq!(
+            std::fs::read(out_dir.join("bin").join("tool.exe")).unwrap(),
+            b"fake-7z-exe"
+        );
+
+        // Corrupt 7z archive must return InvalidArchive cleanly.
+        let corrupt = dir.path().join("bad.7z");
+        std::fs::write(&corrupt, b"not-a-7z-archive").unwrap();
+        let err = extract_verified_7z(&corrupt, &out_dir, &cancel, &|_| {});
+        assert!(matches!(err, Err(EngineDownloadError::InvalidArchive(_))));
     }
 }

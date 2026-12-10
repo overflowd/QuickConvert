@@ -69,16 +69,16 @@ photo.jpg (Right-click in File Explorer)
 
 ## 🧠 Offline Privacy & 3-Tier Engine Architecture
 
-Network access is used **only** when a Tier 3 format needs an engine that isn't cached yet (fetched from [`engines.json`](engines.json) and our verified [`engines-v1`](https://github.com/overflowd/QuickConvert/releases/tag/engines-v1) release, verified with **SHA-256** before extraction):
+Network access is used **only** when checking for app updates or when a Tier 3 format needs an engine that isn't cached yet — downloaded directly from each project's **official upstream release** (pinned in [`engines.json`](engines.json) and verified with **SHA-256** before extraction):
 
-| Tier | Engine | Scope | Download Size |
+| Tier | Engine | Scope | Official Download Size |
 | --- | --- | --- | --- |
 | 🟢 **Tier 1 — Built-in** | Pure Rust (`quickconvert.exe`) | Images (`JPG/PNG/WebP/BMP/GIF/TIFF/ICO/SVG/AVIF out/→PDF`), `PDF→TXT`, `MD/HTML/TXT`, `JSON/YAML/CSV/XML`, `ZIP/7Z/TAR/TAR.GZ` | `0 MB` (included) |
 | 🔵 **Tier 2 — Host OS** | Installed Microsoft Office (hidden COM) | `DOC ↔ DOCX`, `DOC/DOCX/XLS/XLSX/PPT/PPTX/ODT/ODS/ODP/RTF → PDF` | `0 MB` (uses existing Office) |
-| 🟣 **Tier 3 — On-Demand** | **FFmpeg 9.1** | Audio & video conversions | `~88 MB` (one-time) |
-| 🟣 **Tier 3 — On-Demand** | **LibreOffice 26.8.3 Portable** | Office/ODF/RTF fallback when MS Office is absent | `~491 MB` (one-time) |
-| 🟣 **Tier 3 — On-Demand** | **Poppler 26.09.0 (`pdftoppm`)** | `PDF → PNG / JPG / WebP` | `~42 MB` (one-time) |
-| 🟣 **Tier 3 — On-Demand** | **ImageMagick 7.1.2-37** | `AVIF`, `HEIC/HEIF`, and `PSD` inputs | `~13 MB` (one-time) |
+| 🟣 **Tier 3 — On-Demand** | **FFmpeg 9.1** *(GyanD/codexffmpeg)* | Audio & video conversions | `~35 MB` (one-time) |
+| 🟣 **Tier 3 — On-Demand** | **LibreOffice 26.8.3.1** *(The Document Foundation)* | Office/ODF/RTF fallback when MS Office is absent | `~359 MB` (one-time) |
+| 🟣 **Tier 3 — On-Demand** | **Poppler 26.09.0 (`pdftoppm`)** *(poppler-windows)* | `PDF → PNG / JPG / WebP` | `~42 MB` (one-time) |
+| 🟣 **Tier 3 — On-Demand** | **ImageMagick 7.1.2-37** *(ImageMagick/ImageMagick)* | `AVIF`, `HEIC/HEIF`, and `PSD` inputs | `~12 MB` (one-time) |
 
 All external CLI processes launch strictly with `CREATE_NO_WINDOW` and live in `%LocalAppData%\QuickConvert\engines\`.
 
@@ -154,6 +154,6 @@ On-demand Tier 3 conversion engines are standalone third-party executables downl
 | Engine | Version | License |
 | --- | --- | --- |
 | **FFmpeg** | `9.1` | GPL-3.0 |
-| **LibreOffice Portable** | `26.8.3` | MPL-2.0 |
+| **LibreOffice Portable** | `26.8.3.1` | MPL-2.0 |
 | **Poppler (`pdftoppm`)** | `26.09.0-0` | GPL-2.0 |
 | **ImageMagick** | `7.1.2-37` | ImageMagick License |
