@@ -126,9 +126,14 @@ fn register_writes_cascading_menu_quotes_unicode_exe_and_enforces_16_item_cap() 
 
     assert_eq!(mui_verb, "Convert to");
     assert_eq!(subcommands, "");
-    assert_eq!(
-        icon,
-        r#""C:\Users\Şükrü\App Data\QuickConvert\quickconvert.exe",0"#
+    assert!(
+        !icon.contains('"') && icon.ends_with("quickconvert.ico"),
+        "context menu Icon must be an unquoted standalone .ico path, got {icon}"
+    );
+    let icon_bytes = std::fs::read(&icon).expect("extracted quickconvert.ico must exist on disk");
+    assert!(
+        icon_bytes.starts_with(&[0, 0, 1, 0]),
+        "extracted quickconvert.ico must have valid ICO header"
     );
 
     // Verify submenu children: <= 16 cap, no self-target, png command, settings separator.

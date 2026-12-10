@@ -856,6 +856,12 @@ impl SettingsApp {
 
     fn render_context_menu_tab(&mut self, ui: &mut egui::Ui) {
         ui.heading(self.catalog.t("settings.menu.categories"));
+        ui.label(
+            egui::RichText::new(self.catalog.t("settings.menu.categories_hint"))
+                .small()
+                .weak(),
+        );
+        ui.add_space(4.0);
         ui.horizontal_wrapped(|ui| {
             for (cat, key) in [
                 (Category::Image, "settings.cat.image"),

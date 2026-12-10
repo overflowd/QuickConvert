@@ -33,6 +33,7 @@
   "settings.general.view_release": "Sürüm Notları",
   "settings.general.update_failed": "Güncelleme kontrolü başarısız",
   "settings.menu.categories": "Etkin Kategoriler",
+  "settings.menu.categories_hint": "Sağ tık menüsünde hangi dosya gruplarında QuickConvert'in görüneceğini seçin. İşareti kaldırıp Kaydet ve Uygula'ya bastığınızda o dosyalardan gizlenir.",
   "settings.menu.show_settings": "Dönüştür alt menüsünün altında \"Ayarlar...\" göster",
   "settings.menu.targets_heading": "Dosya Türüne Göre Hedef Formatlar",
   "settings.menu.cap_hint": "Sağ tık alt menüsünde hangi hedef formatların görüneceğini seçin (Windows Gezgini alt menü başına en fazla 16 öğeye izin verir).",

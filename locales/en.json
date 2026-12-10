@@ -33,6 +33,7 @@
   "settings.general.view_release": "Release Notes",
   "settings.general.update_failed": "Update check failed",
   "settings.menu.categories": "Enabled Categories",
+  "settings.menu.categories_hint": "Choose which file type groups show QuickConvert in the right-click menu. Uncheck a category and click Save & Apply to hide it from those files.",
   "settings.menu.show_settings": "Show \"Settings...\" at bottom of Convert submenu",
   "settings.menu.targets_heading": "Target Formats per File Type",
   "settings.menu.cap_hint": "Choose which target formats appear in the right-click submenu (Windows Explorer allows at most 16 items per submenu).",

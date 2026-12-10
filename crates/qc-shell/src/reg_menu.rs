@@ -12,6 +12,7 @@ use std::collections::BTreeSet;
 use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use windows_sys::Win32::UI::Shell::{SHChangeNotify, SHCNE_ASSOCCHANGED, SHCNF_IDLIST};
 use winreg::enums::HKEY_CURRENT_USER;
 use winreg::RegKey;
 
@@ -26,6 +27,10 @@ pub const PRODUCTION_AUMID_SUBKEY: &str = r"Software\Classes\AppUserModelId\Quic
 
 const APP_DISPLAY_NAME: &str = "QuickConvert";
 const APP_ICON_BG_COLOR: &str = "FF0D9488";
+
+/// Embedded multi-size `.ico` (16/20/24/32/48/256px) extracted for Windows Explorer's
+/// context menu `Icon` value so Explorer never suffers from quoted `"exe",0` parsing bugs.
+const EMBEDDED_MENU_ICO: &[u8] = include_bytes!("../../qc-app/assets/quickconvert.ico");
 
 /// `CommandFlags` value (`ECF_SEPARATORBEFORE`) that draws a separator above the item.
 const COMMAND_FLAG_SEPARATOR_BEFORE: u32 = 0x20;
@@ -55,16 +60,24 @@ pub struct RegistryMenuManager {
     aumid_subkey: String,
     tracking_file: PathBuf,
     notification_icon_path: PathBuf,
+    menu_icon_path: PathBuf,
 }
 
 impl RegistryMenuManager {
     /// Creates a manager targeting the production `HKCU\Software\Classes\SystemFileAssociations` root.
     pub fn production(tracking_file: PathBuf) -> Self {
+        let notif_icon = notification_icon_path();
+        let menu_icon = notif_icon
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."))
+            .join("quickconvert.ico");
         Self {
             root_subkey: PRODUCTION_ROOT_SUBKEY.to_string(),
             aumid_subkey: PRODUCTION_AUMID_SUBKEY.to_string(),
             tracking_file,
-            notification_icon_path: notification_icon_path(),
+            notification_icon_path: notif_icon,
+            menu_icon_path: menu_icon,
         }
     }
 
@@ -90,16 +103,18 @@ impl RegistryMenuManager {
         } else {
             format!(r"{trimmed}\_AppUserModelId\{APP_USER_MODEL_ID}")
         };
-        let notification_icon_path = tracking_file
+        let icon_dir = tracking_file
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or_else(|| Path::new("."))
-            .join("icon.png");
+            .unwrap_or_else(|| Path::new("."));
+        let notification_icon_path = icon_dir.join("icon.png");
+        let menu_icon_path = icon_dir.join("quickconvert.ico");
         Self {
             root_subkey: trimmed,
             aumid_subkey,
             tracking_file,
             notification_icon_path,
+            menu_icon_path,
         }
     }
 
@@ -190,7 +205,13 @@ impl RegistryMenuManager {
         // Write active extension menus, clearing any prior submenu children first.
         let convert_to_label = catalog.t("menu.convert_to");
         let settings_label = catalog.t("menu.settings");
-        let icon_value = format!("\"{exe_str}\",0");
+        // Write an unquoted standalone multi-size `.ico` path (falling back to unquoted `exe,0`)
+        // because Windows Explorer's shell verb icon loader frequently fails on quoted `"exe",0`
+        // values when paths contain spaces or on Windows 11/10 builds.
+        let icon_value = ensure_menu_ico_at(&self.menu_icon_path)
+            .ok()
+            .and_then(|p| p.to_str().map(str::to_owned))
+            .unwrap_or_else(|| format!("{exe_str},0"));
         let settings_cmd = format!("\"{exe_str}\" settings");
 
         for (ext, src_fmt, targets) in &active_entries {
@@ -241,6 +262,7 @@ impl RegistryMenuManager {
         }
 
         save_tracked_extensions(&self.tracking_file, &active_set)?;
+        self.notify_shell_if_production();
         Ok(active_entries.len())
     }
 
@@ -267,8 +289,37 @@ impl RegistryMenuManager {
             Err(err) => return Err(ShellError::Io(err)),
         }
 
+        self.notify_shell_if_production();
         Ok(removed)
     }
+
+    fn notify_shell_if_production(&self) {
+        if self.root_subkey == PRODUCTION_ROOT_SUBKEY {
+            // SAFETY: Standard Win32 notification with null item lists tells Windows Explorer
+            // to refresh file association verbs and context-menu icons immediately.
+            unsafe {
+                SHChangeNotify(
+                    SHCNE_ASSOCCHANGED as i32,
+                    SHCNF_IDLIST,
+                    std::ptr::null(),
+                    std::ptr::null(),
+                );
+            }
+        }
+    }
+}
+
+fn ensure_menu_ico_at(path: &Path) -> std::io::Result<PathBuf> {
+    let up_to_date = std::fs::read(path)
+        .map(|existing| existing == EMBEDDED_MENU_ICO)
+        .unwrap_or(false);
+    if !up_to_date {
+        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::write(path, EMBEDDED_MENU_ICO)?;
+    }
+    Ok(path.to_path_buf())
 }
 
 fn validate_exe_path(exe_path: &Path) -> Result<&str, ShellError> {
