@@ -7,6 +7,7 @@ pub mod image_conv;
 pub mod manifest;
 pub mod office_com;
 pub mod registry;
+pub mod updater;
 
 pub use archive_conv::Tier1ArchiveConverter;
 pub use cli_engines::{
@@ -23,6 +24,11 @@ pub use office_com::{
     InstalledOffice, OfficeApp, OfficeCommandSpec, OfficeDetector, Tier2OfficeConverter,
 };
 pub use registry::{EngineRouter, RouterEvent};
+pub use updater::{
+    check_for_update, download_and_apply_update, is_installed_build, is_newer_version,
+    parse_semver, ReleaseUpdate, UpdateCheckResult, UpdateError, UpdateLaunchKind,
+    DEFAULT_RELEASES_API_URL,
+};
 
 pub fn crate_name() -> &'static str {
     env!("CARGO_PKG_NAME")

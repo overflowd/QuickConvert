@@ -19,6 +19,7 @@ impl LocaleCatalog {
         let en_strings = parse_catalog(EN_JSON);
         let primary = match mode {
             LanguageMode::English => "en".to_string(),
+            LanguageMode::Turkish => "tr".to_string(),
             LanguageMode::SystemDefault => os_locale
                 .and_then(|tag| tag.split(['-', '_']).next())
                 .map(|lang| lang.trim().to_ascii_lowercase())
@@ -82,6 +83,10 @@ mod tests {
     fn i18n_defaults_english_and_falls_back_cleanly() {
         let en = LocaleCatalog::resolve(LanguageMode::English, Some("tr-TR"));
         assert_eq!(en.t("menu.convert_to"), "Convert to");
+
+        let explicit_tr = LocaleCatalog::resolve(LanguageMode::Turkish, Some("en-US"));
+        assert_eq!(explicit_tr.t("menu.convert_to"), "Dönüştür");
+        assert_eq!(explicit_tr.t("menu.settings"), "Ayarlar...");
 
         let tr = LocaleCatalog::resolve(LanguageMode::SystemDefault, Some("tr-TR"));
         assert_eq!(tr.t("menu.convert_to"), "Dönüştür");

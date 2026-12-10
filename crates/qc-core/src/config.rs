@@ -25,6 +25,7 @@ pub enum VisibilityMode {
 pub enum LanguageMode {
     #[default]
     English,
+    Turkish,
     SystemDefault,
 }
 

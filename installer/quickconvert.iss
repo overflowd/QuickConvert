@@ -4,7 +4,7 @@
 #define MyAppName "QuickConvert"
 #define MyAppVersion "0.1.0"
 #define MyAppPublisher "QuickConvert Contributors"
-#define MyAppURL "https://github.com/quickconvert/quickconvert"
+#define MyAppURL "https://github.com/overflowd/QuickConvert"
 #define MyAppExeName "quickconvert.exe"
 
 [Setup]
@@ -32,6 +32,7 @@ Compression=lzma2/ultra64
 SolidCompression=yes
 WizardStyle=modern
 CloseApplications=yes
+RestartApplications=yes
 
 [Languages]
 Name: "english"; MessagesFile: "compiler:Default.isl"
@@ -41,7 +42,7 @@ Source: "..\target\release\{#MyAppExeName}"; DestDir: "{app}"; Flags: ignorevers
 Source: "..\LICENSE"; DestDir: "{app}"; Flags: ignoreversion
 
 [Icons]
-Name: "{autoprograms}\{#MyAppName} Settings"; Filename: "{app}\{#MyAppExeName}"; Parameters: "settings"; WorkingDir: "{app}"; IconFilename: "{app}\{#MyAppExeName}"; AppUserModelID: "QuickConvert.App"; Comment: "Configure QuickConvert formats, visibility modes, and engines"
+Name: "{autoprograms}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; Parameters: "settings"; WorkingDir: "{app}"; IconFilename: "{app}\{#MyAppExeName}"; AppUserModelID: "QuickConvert.App"; Comment: "Configure QuickConvert formats, visibility modes, and engines"
 
 [Run]
 Filename: "{app}\{#MyAppExeName}"; Parameters: "register"; Flags: runhidden waituntilterminated; StatusMsg: "Registering Windows Explorer context menu..."

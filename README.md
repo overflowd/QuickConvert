@@ -86,9 +86,10 @@ All external CLI processes launch strictly with `CREATE_NO_WINDOW` and live in `
 
 ## ⚙️ Visibility Modes & Settings
 
-Open **QuickConvert Settings** from the Start Menu (**QuickConvert Settings**), from **Settings...** inside the context menu, or by running `quickconvert.exe` directly. Configuration is stored in `%AppData%\QuickConvert\config.json`:
+Open **QuickConvert** from the Start Menu, from **Settings...** inside the context menu, or by running `quickconvert.exe` directly. Configuration is stored in `%AppData%\QuickConvert\config.json`:
 
-- **🌐 Language:** `English` *(default)* or `System Default` (auto-detects Windows locale with English fallback; ships with `en` and `tr` catalogs).
+- **🌐 Language:** `English` *(default)*, `Türkçe`, or `System Default` (auto-detects Windows locale with English fallback).
+- **🔄 In-App Updates:** Automatically checks GitHub Releases on launch (and on demand via **Check for Updates**) with one-click in-app updating for both installed and portable copies.
 - **👁️ Visibility Modes:**
   - **Silent *(Default)*:** No taskbar window; native Windows Toast notifications for errors, long jobs, engine downloads, and optional short-job completion.
   - **Taskbar Progress Window:** Compact live progress window with per-file progress, **Cancel**, and **Open Folder**.

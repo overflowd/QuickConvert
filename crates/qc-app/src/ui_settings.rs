@@ -5,7 +5,10 @@ use qc_core::format::{
     default_menu_targets, valid_targets, Category, Format, MAX_SUBMENU_ITEMS,
 };
 use qc_core::i18n::LocaleCatalog;
-use qc_engines::{EngineManager, EngineStatus, InstalledOffice, OfficeDetector};
+use qc_engines::{
+    check_for_update, download_and_apply_update, EngineManager, EngineStatus, InstalledOffice,
+    OfficeDetector, ReleaseUpdate, UpdateCheckResult, UpdateLaunchKind, DEFAULT_RELEASES_API_URL,
+};
 use qc_shell::RegistryMenuManager;
 use std::collections::{BTreeSet, HashMap};
 use std::path::PathBuf;
@@ -111,7 +114,9 @@ pub fn open_settings_window(config_path: PathBuf) -> Result<(), String> {
         Box::new(move |cc| {
             cc.egui_ctx
                 .options_mut(|o| o.theme_preference = egui::ThemePreference::System);
-            Ok(Box::new(SettingsApp::new(config_path, config, os_locale, catalog)))
+            let mut app = SettingsApp::new(config_path, config, os_locale, catalog);
+            app.start_update_check(cc.egui_ctx.clone());
+            Ok(Box::new(app))
         }),
     )
     .map_err(|e| format!("failed to open settings window: {e}"))
@@ -137,6 +142,29 @@ struct ActiveDownload {
     handle: Option<std::thread::JoinHandle<()>>,
 }
 
+enum UpdateDownloadEvent {
+    Progress(f32),
+    Finished(Result<UpdateLaunchKind, String>),
+}
+
+enum UpdateState {
+    Idle,
+    Checking {
+        rx: Receiver<Result<UpdateCheckResult, String>>,
+        handle: Option<std::thread::JoinHandle<()>>,
+    },
+    UpToDate,
+    Available(ReleaseUpdate),
+    Downloading {
+        update: ReleaseUpdate,
+        fraction: f32,
+        cancel: Arc<AtomicBool>,
+        rx: Receiver<UpdateDownloadEvent>,
+        handle: Option<std::thread::JoinHandle<()>>,
+    },
+    Error(String),
+}
+
 struct StatusBanner {
     text: String,
     is_error: bool,
@@ -154,6 +182,7 @@ struct SettingsApp {
     engine_statuses: Vec<EngineStatus>,
     installed_office: InstalledOffice,
     downloads: HashMap<EngineId, ActiveDownload>,
+    update_state: UpdateState,
     status_message: Option<StatusBanner>,
 }
 
@@ -178,6 +207,7 @@ impl SettingsApp {
             engine_statuses,
             installed_office,
             downloads: HashMap::new(),
+            update_state: UpdateState::Idle,
             status_message: None,
         }
     }
@@ -288,6 +318,149 @@ impl SettingsApp {
         );
     }
 
+    fn start_update_check(&mut self, ctx: egui::Context) {
+        if matches!(
+            self.update_state,
+            UpdateState::Checking { .. } | UpdateState::Downloading { .. }
+        ) {
+            return;
+        }
+        let (tx, rx) = mpsc::channel();
+        let current = env!("CARGO_PKG_VERSION").to_string();
+        let handle = std::thread::spawn(move || {
+            let res = check_for_update(&current, DEFAULT_RELEASES_API_URL)
+                .map_err(|e| e.to_string());
+            let _ = tx.send(res);
+            ctx.request_repaint();
+        });
+        self.update_state = UpdateState::Checking {
+            rx,
+            handle: Some(handle),
+        };
+    }
+
+    fn start_update_download(&mut self, update: ReleaseUpdate, ctx: egui::Context) {
+        let exe_path = match std::env::current_exe() {
+            Ok(p) => p,
+            Err(err) => {
+                self.set_status(format!("Failed to locate executable: {err}"), true);
+                return;
+            }
+        };
+        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel_clone = Arc::clone(&cancel);
+        let update_clone = update.clone();
+        let (tx, rx) = mpsc::channel();
+        let handle = std::thread::spawn(move || {
+            let res = download_and_apply_update(&update_clone, &exe_path, &cancel_clone, &|p| {
+                let _ = tx.send(UpdateDownloadEvent::Progress(p));
+                ctx.request_repaint();
+            })
+            .map_err(|e| e.to_string());
+            let _ = tx.send(UpdateDownloadEvent::Finished(res));
+            ctx.request_repaint();
+        });
+        self.update_state = UpdateState::Downloading {
+            update,
+            fraction: 0.0,
+            cancel,
+            rx,
+            handle: Some(handle),
+        };
+    }
+
+    fn poll_updates(&mut self, ctx: &egui::Context) {
+        let mut next_state: Option<UpdateState> = None;
+        let mut status_err: Option<String> = None;
+        let mut should_close = false;
+
+        match &mut self.update_state {
+            UpdateState::Checking { rx, handle } => match rx.try_recv() {
+                Ok(Ok(UpdateCheckResult::UpToDate { .. })) => {
+                    if let Some(h) = handle.take() {
+                        let _ = h.join();
+                    }
+                    next_state = Some(UpdateState::UpToDate);
+                }
+                Ok(Ok(UpdateCheckResult::Available(update))) => {
+                    if let Some(h) = handle.take() {
+                        let _ = h.join();
+                    }
+                    next_state = Some(UpdateState::Available(update));
+                }
+                Ok(Err(err)) => {
+                    if let Some(h) = handle.take() {
+                        let _ = h.join();
+                    }
+                    next_state = Some(UpdateState::Error(err));
+                }
+                Err(TryRecvError::Disconnected) => {
+                    if let Some(h) = handle.take() {
+                        let _ = h.join();
+                    }
+                    next_state = Some(UpdateState::Error("update checker exited unexpectedly".into()));
+                }
+                Err(TryRecvError::Empty) => {
+                    ctx.request_repaint_after(Duration::from_millis(120));
+                }
+            },
+            UpdateState::Downloading {
+                update,
+                fraction,
+                rx,
+                handle,
+                ..
+            } => {
+                let mut finished: Option<Result<UpdateLaunchKind, String>> = None;
+                loop {
+                    match rx.try_recv() {
+                        Ok(UpdateDownloadEvent::Progress(p)) => {
+                            *fraction = p.clamp(0.0, 1.0);
+                        }
+                        Ok(UpdateDownloadEvent::Finished(res)) => {
+                            finished = Some(res);
+                            break;
+                        }
+                        Err(TryRecvError::Empty) => break,
+                        Err(TryRecvError::Disconnected) => {
+                            finished = Some(Err("update download worker exited unexpectedly".into()));
+                            break;
+                        }
+                    }
+                }
+                if let Some(res) = finished {
+                    if let Some(h) = handle.take() {
+                        let _ = h.join();
+                    }
+                    match res {
+                        Ok(_) => {
+                            should_close = true;
+                            next_state = Some(UpdateState::Idle);
+                        }
+                        Err(err) => {
+                            let u = update.clone();
+                            status_err = Some(format!("Update: {err}"));
+                            next_state = Some(UpdateState::Available(u));
+                        }
+                    }
+                } else {
+                    ctx.request_repaint_after(Duration::from_millis(60));
+                }
+            }
+            _ => {}
+        }
+
+        if let Some(st) = next_state {
+            self.update_state = st;
+        }
+        if let Some(err) = status_err {
+            self.set_status(err, true);
+        }
+        if should_close {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        }
+    }
+
     fn cancel_and_join_downloads(&mut self) {
         for dl in self.downloads.values() {
             dl.cancel.store(true, Ordering::Relaxed);
@@ -296,6 +469,19 @@ impl SettingsApp {
             if let Some(handle) = dl.handle.take() {
                 let _ = handle.join();
             }
+        }
+        match &mut self.update_state {
+            UpdateState::Downloading { cancel, handle, .. } => {
+                cancel.store(true, Ordering::Relaxed);
+                if let Some(h) = handle.take() {
+                    let _ = h.join();
+                }
+            }
+            UpdateState::Checking { handle, .. } => {
+                // Checking uses a short HTTP timeout; detach cleanly on immediate close.
+                let _ = handle.take();
+            }
+            _ => {}
         }
     }
 
@@ -448,6 +634,11 @@ impl SettingsApp {
         );
         ui.radio_value(
             &mut self.config.language,
+            LanguageMode::Turkish,
+            self.catalog.t("settings.general.lang.turkish"),
+        );
+        ui.radio_value(
+            &mut self.config.language,
             LanguageMode::SystemDefault,
             self.catalog.t("settings.general.lang.system"),
         );
@@ -507,6 +698,122 @@ impl SettingsApp {
                 self.unregister_menu_now();
             }
         });
+
+        ui.add_space(12.0);
+        ui.separator();
+        ui.add_space(6.0);
+        ui.heading(self.catalog.t("settings.general.updates_heading"));
+        ui.label(format!(
+            "{}: v{}",
+            self.catalog.t("settings.general.current_version"),
+            env!("CARGO_PKG_VERSION")
+        ));
+        ui.add_space(4.0);
+
+        let ctx = ui.ctx().clone();
+        let mut req_check = false;
+        let mut req_download: Option<ReleaseUpdate> = None;
+
+        match &self.update_state {
+            UpdateState::Idle => {
+                if ui
+                    .button(self.catalog.t("settings.general.check_updates"))
+                    .clicked()
+                {
+                    req_check = true;
+                }
+            }
+            UpdateState::Checking { .. } => {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label(self.catalog.t("settings.general.checking_updates"));
+                });
+            }
+            UpdateState::UpToDate => {
+                ui.horizontal(|ui| {
+                    if ui
+                        .button(self.catalog.t("settings.general.check_updates"))
+                        .clicked()
+                    {
+                        req_check = true;
+                    }
+                    ui.label(
+                        egui::RichText::new(self.catalog.t("settings.general.up_to_date")).weak(),
+                    );
+                });
+            }
+            UpdateState::Available(update) => {
+                let update_clone = update.clone();
+                ui.label(
+                    egui::RichText::new(format!(
+                        "{}: v{}",
+                        self.catalog.t("settings.general.update_available"),
+                        update_clone.version
+                    ))
+                    .strong(),
+                );
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    if ui
+                        .button(self.catalog.t("settings.general.update_now"))
+                        .clicked()
+                    {
+                        req_download = Some(update_clone.clone());
+                    }
+                    if ui
+                        .button(self.catalog.t("settings.general.check_updates"))
+                        .clicked()
+                    {
+                        req_check = true;
+                    }
+                    ui.hyperlink_to(
+                        self.catalog.t("settings.general.view_release"),
+                        &update_clone.release_url,
+                    );
+                });
+            }
+            UpdateState::Downloading {
+                fraction, cancel, ..
+            } => {
+                ui.horizontal(|ui| {
+                    ui.label(self.catalog.t("settings.general.updating"));
+                    ui.add(
+                        egui::ProgressBar::new(*fraction)
+                            .desired_width(180.0)
+                            .show_percentage(),
+                    );
+                    if ui.button(self.catalog.t("settings.engines.cancel")).clicked() {
+                        cancel.store(true, Ordering::Relaxed);
+                    }
+                });
+            }
+            UpdateState::Error(err) => {
+                let err_text = err.clone();
+                ui.horizontal(|ui| {
+                    if ui
+                        .button(self.catalog.t("settings.general.check_updates"))
+                        .clicked()
+                    {
+                        req_check = true;
+                    }
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "{}: {err_text}",
+                            self.catalog.t("settings.general.update_failed")
+                        ))
+                        .small()
+                        .color(ui.visuals().error_fg_color),
+                    );
+                });
+            }
+        }
+
+        if req_check {
+            self.start_update_check(ctx.clone());
+        }
+        if let Some(u) = req_download {
+            self.start_update_download(u, ctx);
+        }
     }
 
     fn render_context_menu_tab(&mut self, ui: &mut egui::Ui) {
@@ -682,7 +989,25 @@ impl SettingsApp {
     }
 
     fn render_engines_tab(&mut self, ui: &mut egui::Ui) {
+        ui.heading(self.catalog.t("settings.engines.tier1_heading"));
+        ui.add(
+            egui::Label::new(
+                egui::RichText::new(self.catalog.t("settings.engines.tier1_explain")).weak(),
+            )
+            .wrap(),
+        );
+
+        ui.add_space(10.0);
+        ui.separator();
+        ui.add_space(6.0);
         ui.heading(self.catalog.t("settings.engines.office_heading"));
+        ui.add(
+            egui::Label::new(
+                egui::RichText::new(self.catalog.t("settings.engines.tier2_explain")).weak(),
+            )
+            .wrap(),
+        );
+        ui.add_space(4.0);
         ui.checkbox(
             &mut self.config.use_ms_office,
             self.catalog.t("settings.engines.use_office"),
@@ -707,10 +1032,16 @@ impl SettingsApp {
             }
         });
 
-        ui.add_space(12.0);
+        ui.add_space(10.0);
         ui.separator();
         ui.add_space(6.0);
         ui.heading(self.catalog.t("settings.engines.tier3_heading"));
+        ui.add(
+            egui::Label::new(
+                egui::RichText::new(self.catalog.t("settings.engines.tier3_explain")).weak(),
+            )
+            .wrap(),
+        );
         ui.add_space(6.0);
 
         let mut download_req: Option<EngineId> = None;
@@ -740,12 +1071,9 @@ impl SettingsApp {
                                 .strong(),
                             );
                             if let Some(desc_key) = engine_description_key(status.spec.id) {
-                                ui.add(
-                                    egui::Label::new(
-                                        egui::RichText::new(self.catalog.t(desc_key)).small(),
-                                    )
-                                    .wrap(),
-                                );
+                                ui.add_space(2.0);
+                                ui.add(egui::Label::new(self.catalog.t(desc_key)).wrap());
+                                ui.add_space(2.0);
                             }
                             let state_text = if status.installed {
                                 format!(
@@ -880,6 +1208,7 @@ impl eframe::App for SettingsApp {
             self.cancel_and_join_downloads();
         }
         self.poll_downloads(ui.ctx());
+        self.poll_updates(ui.ctx());
         self.clear_expired_status(Instant::now(), Some(ui.ctx()));
 
         egui::Panel::top("settings_tabs").show(ui, |ui| {
@@ -905,6 +1234,24 @@ impl eframe::App for SettingsApp {
                     SettingsTab::Engines,
                     self.catalog.t("settings.tab.engines"),
                 );
+                if let UpdateState::Available(update) = &self.update_state {
+                    let badge = format!(
+                        "{}: v{}",
+                        self.catalog.t("settings.general.update_available"),
+                        update.version
+                    );
+                    let row_h = ui.spacing().interact_size.y;
+                    let rem_w = ui.available_width().max(0.0);
+                    ui.allocate_ui_with_layout(
+                        egui::vec2(rem_w, row_h),
+                        egui::Layout::right_to_left(egui::Align::Center),
+                        |ui| {
+                            if ui.small_button(badge).clicked() {
+                                self.active_tab = SettingsTab::General;
+                            }
+                        },
+                    );
+                }
             });
             ui.add_space(4.0);
         });
@@ -1034,6 +1381,7 @@ mod tests {
             engine_statuses: Vec::new(),
             installed_office: InstalledOffice::default(),
             downloads: HashMap::new(),
+            update_state: UpdateState::Idle,
             status_message: None,
         };
 
@@ -1097,6 +1445,7 @@ mod tests {
             engine_statuses: Vec::new(),
             installed_office: InstalledOffice::default(),
             downloads: HashMap::new(),
+            update_state: UpdateState::Idle,
             status_message: Some(StatusBanner {
                 text: "FFmpeg: checksum mismatch: expected 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef, got fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210".to_string(),
                 is_error: true,
@@ -1154,6 +1503,7 @@ mod tests {
             engine_statuses: Vec::new(),
             installed_office: InstalledOffice::default(),
             downloads: HashMap::new(),
+            update_state: UpdateState::Idle,
             status_message: None,
         };
 
@@ -1245,6 +1595,7 @@ mod tests {
             engine_statuses: Vec::new(),
             installed_office: InstalledOffice::default(),
             downloads: HashMap::new(),
+            update_state: UpdateState::Idle,
             status_message: None,
         };
 
@@ -1279,12 +1630,14 @@ mod tests {
             engine_statuses: statuses,
             installed_office: InstalledOffice::default(),
             downloads: HashMap::new(),
+            update_state: UpdateState::Idle,
             status_message: None,
         };
 
         let ctx = egui::Context::default();
-        let mut content_h = 0.0;
-        for _ in 0..10 {
+        let mut content_h_5 = 0.0;
+        let mut content_h_10 = 0.0;
+        for frame in 0..10 {
             let raw_input = egui::RawInput {
                 screen_rect: Some(egui::Rect::from_min_size(
                     egui::Pos2::ZERO,
@@ -1297,14 +1650,19 @@ mod tests {
                     let resp = ui.vertical(|ui| {
                         app.render_engines_tab(ui);
                     });
-                    content_h = resp.response.rect.height();
+                    if frame == 4 {
+                        content_h_5 = resp.response.rect.height();
+                    }
+                    if frame == 9 {
+                        content_h_10 = resp.response.rect.height();
+                    }
                 });
             });
             full_output.textures_delta.clear();
         }
         assert!(
-            content_h < 460.0,
-            "engines tab cards unexpectedly expanded vertically: {content_h}"
+            (content_h_10 - content_h_5).abs() < 1.0 && content_h_10 < 820.0,
+            "engines tab cards unexpectedly expanded vertically: frame5={content_h_5}, frame10={content_h_10}"
         );
     }
 }
