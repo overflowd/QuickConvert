@@ -1,17 +1,35 @@
-//! Windows toast notifications (`tauri-winrt-notification`) with visibility-aware
-//! policy gating and an optional `SystemTray` controller (`tray-icon`).
+//! Windows toast notifications (WinRT `ToastNotificationManager`) with visibility-aware
+//! policy gating, in-place data-bound progress updates, embedded app icon support, and an
+//! optional `SystemTray` controller (`tray-icon`).
 
 use qc_core::config::VisibilityMode;
 use qc_core::i18n::LocaleCatalog;
-use tauri_winrt_notification::{Duration, Progress, Toast};
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 use tray_icon::menu::{Menu, MenuEvent, MenuId, MenuItem};
 use tray_icon::{Icon, TrayIcon, TrayIconBuilder};
+use windows::core::{h, HSTRING};
+use windows::Data::Xml::Dom::XmlDocument;
+use windows::Foundation::Collections::StringMap;
+use windows::UI::Notifications::{
+    NotificationData, NotificationUpdateResult, ToastNotification, ToastNotificationManager,
+};
 
 /// Minimum elapsed time (ms) before long-job progress or success toasts emit by default.
 pub const SHORT_JOB_THRESHOLD_MS: u64 = 2_000;
 
 /// Application User Model ID registered for QuickConvert toast notifications.
 pub const APP_USER_MODEL_ID: &str = "QuickConvert.App";
+
+/// Fallback AUMID used only when QuickConvert's own AUMID is not yet registered.
+const POWERSHELL_APP_ID: &str =
+    "{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}\\WindowsPowerShell\\v1.0\\powershell.exe";
+
+/// Embedded 256x256 PNG app icon written to disk for AUMID `IconUri` and toast `appLogoOverride`.
+const EMBEDDED_ICON_PNG: &[u8] = include_bytes!("../../../assets/icon.png");
+
+const PROGRESS_TOAST_TAG: &str = "qc-progress";
+const PROGRESS_TOAST_GROUP: &str = "qc-group";
 
 const TRAY_TOOLTIP_DEFAULT: &str = "QuickConvert";
 const MENU_ID_SETTINGS: &str = "qc.tray.settings";
@@ -80,18 +98,111 @@ impl NotificationPolicy {
     }
 }
 
-/// Windows WinRT toast notifier with clean fallback to the PowerShell AUMID when unregistered.
-#[derive(Debug, Clone)]
+/// Returns the default per-user path for QuickConvert's PNG notification icon
+/// (`%LocalAppData%\QuickConvert\icon.png`).
+pub fn notification_icon_path() -> PathBuf {
+    let base = std::env::var_os("LOCALAPPDATA")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("USERPROFILE")
+                .filter(|v| !v.is_empty())
+                .map(|p| PathBuf::from(p).join("AppData").join("Local"))
+        })
+        .unwrap_or_else(std::env::temp_dir);
+    base.join("QuickConvert").join("icon.png")
+}
+
+/// Writes the embedded QuickConvert PNG icon to `path` if missing or out of date.
+pub fn ensure_notification_icon_at(path: &Path) -> std::io::Result<PathBuf> {
+    let needs_write = match std::fs::metadata(path) {
+        Ok(meta) => !meta.is_file() || meta.len() != EMBEDDED_ICON_PNG.len() as u64,
+        Err(_) => true,
+    };
+    if needs_write {
+        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::write(path, EMBEDDED_ICON_PNG)?;
+    }
+    Ok(path.to_path_buf())
+}
+
+/// Ensures the default notification PNG icon exists at [`notification_icon_path`].
+pub fn ensure_notification_icon_file() -> Option<PathBuf> {
+    ensure_notification_icon_at(&notification_icon_path()).ok()
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ActiveProgressToast {
+    app_id: String,
+    seq: u32,
+    dismissed: bool,
+}
+
+#[derive(Debug, Default)]
+struct ProgressSessionState {
+    active: Option<ActiveProgressToast>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ProgressDispatch {
+    CreateInitial,
+    UpdateInPlace { app_id: String, seq: u32 },
+    SkipDismissed,
+}
+
+impl ProgressSessionState {
+    fn plan_progress(&mut self) -> ProgressDispatch {
+        match &mut self.active {
+            None => ProgressDispatch::CreateInitial,
+            Some(active) if active.dismissed => ProgressDispatch::SkipDismissed,
+            Some(active) => {
+                active.seq = active.seq.saturating_add(1).max(2);
+                ProgressDispatch::UpdateInPlace {
+                    app_id: active.app_id.clone(),
+                    seq: active.seq,
+                }
+            }
+        }
+    }
+
+    fn mark_created(&mut self, app_id: String) {
+        self.active = Some(ActiveProgressToast {
+            app_id,
+            seq: 1,
+            dismissed: false,
+        });
+    }
+
+    fn mark_dismissed(&mut self) {
+        if let Some(active) = &mut self.active {
+            active.dismissed = true;
+        }
+    }
+
+    fn clear(&mut self) {
+        self.active = None;
+    }
+}
+
+/// Windows WinRT toast notifier supporting embedded app icon display, smooth in-place
+/// progress bar updates (zero popup spam), and fallback to PowerShell's AUMID when unregistered.
+#[derive(Debug)]
 pub struct WindowsToastNotifier {
     app_id: String,
+    icon_path: Option<PathBuf>,
+    session: Mutex<ProgressSessionState>,
 }
 
 impl WindowsToastNotifier {
-    /// Creates a notifier targeting `app_id`, falling back to [`Toast::POWERSHELL_APP_ID`] if
+    /// Creates a notifier targeting `app_id`, falling back to PowerShell's AUMID if
     /// the OS rejects an unregistered AUMID.
     pub fn new(app_id: impl Into<String>) -> Self {
         Self {
             app_id: app_id.into(),
+            icon_path: ensure_notification_icon_file(),
+            session: Mutex::new(ProgressSessionState::default()),
         }
     }
 }
@@ -104,51 +215,247 @@ impl Default for WindowsToastNotifier {
 
 impl Notifier for WindowsToastNotifier {
     fn send(&self, title: &str, body: &str, kind: ToastKind) {
-        if show_toast_with_app_id(&self.app_id, title, body, kind).is_err()
-            && self.app_id != Toast::POWERSHELL_APP_ID
-        {
-            // Swallow non-fatal OS errors (e.g., Focus Assist, headless session) so conversions never fail.
-            let _ = show_toast_with_app_id(Toast::POWERSHELL_APP_ID, title, body, kind);
+        let mut session = self
+            .session
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+
+        match kind {
+            ToastKind::Progress { fraction } => {
+                let (clamped, pct) = normalize_progress_fraction(fraction);
+                match session.plan_progress() {
+                    ProgressDispatch::SkipDismissed => {}
+                    ProgressDispatch::CreateInitial => {
+                        if let Some(used_app_id) = self.show_with_fallback(|app_id| {
+                            show_progress_toast(
+                                app_id,
+                                self.icon_path.as_deref(),
+                                title,
+                                body,
+                                clamped,
+                                pct,
+                            )
+                        }) {
+                            session.mark_created(used_app_id);
+                        }
+                    }
+                    ProgressDispatch::UpdateInPlace { app_id, seq } => {
+                        if let Ok(NotificationUpdateResult::NotificationNotFound) =
+                            update_progress_toast(&app_id, body, clamped, pct, seq)
+                        {
+                            session.mark_dismissed();
+                        }
+                    }
+                }
+            }
+            ToastKind::Info | ToastKind::Success | ToastKind::Error => {
+                let replace_progress = session.active.is_some();
+                session.clear();
+                let _ = self.show_with_fallback(|app_id| {
+                    show_standard_toast(
+                        app_id,
+                        self.icon_path.as_deref(),
+                        title,
+                        body,
+                        kind,
+                        replace_progress,
+                    )
+                });
+            }
         }
     }
 }
 
-fn show_toast_with_app_id(
+impl WindowsToastNotifier {
+    fn show_with_fallback(
+        &self,
+        mut show_fn: impl FnMut(&str) -> windows::core::Result<()>,
+    ) -> Option<String> {
+        if show_fn(&self.app_id).is_ok() {
+            return Some(self.app_id.clone());
+        }
+        if self.app_id != POWERSHELL_APP_ID && show_fn(POWERSHELL_APP_ID).is_ok() {
+            return Some(POWERSHELL_APP_ID.to_string());
+        }
+        None
+    }
+}
+
+fn normalize_progress_fraction(fraction: f32) -> (f32, u32) {
+    let clamped = if fraction.is_finite() {
+        fraction.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let pct = (clamped * 100.0).round() as u32;
+    (clamped, pct)
+}
+
+fn path_to_file_uri(path: &Path) -> String {
+    let raw = path.to_string_lossy();
+    let stripped = raw.strip_prefix(r"\\?\").unwrap_or(&raw);
+    let mut uri = String::from("file:///");
+    for ch in stripped.chars() {
+        match ch {
+            '\\' => uri.push('/'),
+            '%' => uri.push_str("%25"),
+            ' ' => uri.push_str("%20"),
+            '#' => uri.push_str("%23"),
+            '?' => uri.push_str("%3F"),
+            other => uri.push(other),
+        }
+    }
+    uri
+}
+
+fn append_app_logo(
+    xml_doc: &XmlDocument,
+    binding: &windows::Data::Xml::Dom::XmlElement,
+    icon_path: Option<&Path>,
+) -> windows::core::Result<()> {
+    let Some(icon_path) = icon_path.filter(|p| p.is_file()) else {
+        return Ok(());
+    };
+    let img = xml_doc.CreateElement(h!("image"))?;
+    img.SetAttribute(h!("placement"), h!("appLogoOverride"))?;
+    img.SetAttribute(h!("src"), &HSTRING::from(path_to_file_uri(icon_path)))?;
+    img.SetAttribute(h!("alt"), h!("QuickConvert"))?;
+    binding.AppendChild(&img)?;
+    Ok(())
+}
+
+fn append_silent_audio(
+    xml_doc: &XmlDocument,
+    toast_el: &windows::Data::Xml::Dom::XmlElement,
+) -> windows::core::Result<()> {
+    let audio = xml_doc.CreateElement(h!("audio"))?;
+    audio.SetAttribute(h!("silent"), h!("true"))?;
+    toast_el.AppendChild(&audio)?;
+    Ok(())
+}
+
+fn build_progress_data(
+    body: &str,
+    clamped: f32,
+    pct: u32,
+    seq: u32,
+) -> windows::core::Result<NotificationData> {
+    let map = StringMap::new()?;
+    map.Insert(h!("progressTitle"), &HSTRING::from(body))?;
+    map.Insert(h!("progressStatus"), &HSTRING::from(body))?;
+    map.Insert(h!("progressValue"), &HSTRING::from(format!("{clamped:.4}")))?;
+    map.Insert(h!("progressValueString"), &HSTRING::from(format!("{pct}%")))?;
+    NotificationData::CreateNotificationDataWithValuesAndSequenceNumber(&map, seq)
+}
+
+fn show_progress_toast(
     app_id: &str,
+    icon_path: Option<&Path>,
+    title: &str,
+    body: &str,
+    clamped: f32,
+    pct: u32,
+) -> windows::core::Result<()> {
+    let xml_doc = XmlDocument::new()?;
+    let toast_el = xml_doc.CreateElement(h!("toast"))?;
+    toast_el.SetAttribute(h!("duration"), h!("long"))?;
+
+    let visual = xml_doc.CreateElement(h!("visual"))?;
+    let binding = xml_doc.CreateElement(h!("binding"))?;
+    binding.SetAttribute(h!("template"), h!("ToastGeneric"))?;
+
+    append_app_logo(&xml_doc, &binding, icon_path)?;
+
+    let title_el = xml_doc.CreateElement(h!("text"))?;
+    title_el.SetInnerText(&HSTRING::from(title))?;
+    binding.AppendChild(&title_el)?;
+
+    let progress_el = xml_doc.CreateElement(h!("progress"))?;
+    progress_el.SetAttribute(h!("title"), h!("{progressTitle}"))?;
+    progress_el.SetAttribute(h!("value"), h!("{progressValue}"))?;
+    progress_el.SetAttribute(h!("valueStringOverride"), h!("{progressValueString}"))?;
+    progress_el.SetAttribute(h!("status"), h!("{progressStatus}"))?;
+    binding.AppendChild(&progress_el)?;
+
+    visual.AppendChild(&binding)?;
+    toast_el.AppendChild(&visual)?;
+    append_silent_audio(&xml_doc, &toast_el)?;
+    xml_doc.AppendChild(&toast_el)?;
+
+    let toast = ToastNotification::CreateToastNotification(&xml_doc)?;
+    toast.SetTag(&HSTRING::from(PROGRESS_TOAST_TAG))?;
+    toast.SetGroup(&HSTRING::from(PROGRESS_TOAST_GROUP))?;
+    let data = build_progress_data(body, clamped, pct, 1)?;
+    toast.SetData(&data)?;
+
+    let notifier = ToastNotificationManager::CreateToastNotifierWithId(&HSTRING::from(app_id))?;
+    notifier.Show(&toast)?;
+    Ok(())
+}
+
+fn update_progress_toast(
+    app_id: &str,
+    body: &str,
+    clamped: f32,
+    pct: u32,
+    seq: u32,
+) -> windows::core::Result<NotificationUpdateResult> {
+    let data = build_progress_data(body, clamped, pct, seq)?;
+    let notifier = ToastNotificationManager::CreateToastNotifierWithId(&HSTRING::from(app_id))?;
+    notifier.UpdateWithTagAndGroup(
+        &data,
+        &HSTRING::from(PROGRESS_TOAST_TAG),
+        &HSTRING::from(PROGRESS_TOAST_GROUP),
+    )
+}
+
+fn show_standard_toast(
+    app_id: &str,
+    icon_path: Option<&Path>,
     title: &str,
     body: &str,
     kind: ToastKind,
-) -> tauri_winrt_notification::Result<()> {
-    let mut toast = Toast::new(app_id).title(title).text1(body);
-    let progress_data;
-    match kind {
-        ToastKind::Info | ToastKind::Success => {
-            toast = toast.duration(Duration::Short).sound(None);
-        }
-        ToastKind::Progress { fraction } => {
-            let clamped = if fraction.is_finite() {
-                fraction.clamp(0.0, 1.0)
-            } else {
-                0.0
-            };
-            let pct = (clamped * 100.0).round() as u32;
-            progress_data = Progress {
-                tag: "quickconvert-progress".to_string(),
-                title: title.to_string(),
-                status: body.to_string(),
-                value: clamped,
-                value_string: format!("{pct}%"),
-            };
-            toast = toast
-                .progress(&progress_data)
-                .duration(Duration::Short)
-                .sound(None);
-        }
-        ToastKind::Error => {
-            toast = toast.duration(Duration::Long);
-        }
+    replace_progress: bool,
+) -> windows::core::Result<()> {
+    let xml_doc = XmlDocument::new()?;
+    let toast_el = xml_doc.CreateElement(h!("toast"))?;
+    let duration = match kind {
+        ToastKind::Error => h!("long"),
+        _ => h!("short"),
+    };
+    toast_el.SetAttribute(h!("duration"), duration)?;
+
+    let visual = xml_doc.CreateElement(h!("visual"))?;
+    let binding = xml_doc.CreateElement(h!("binding"))?;
+    binding.SetAttribute(h!("template"), h!("ToastGeneric"))?;
+
+    append_app_logo(&xml_doc, &binding, icon_path)?;
+
+    let title_el = xml_doc.CreateElement(h!("text"))?;
+    title_el.SetInnerText(&HSTRING::from(title))?;
+    binding.AppendChild(&title_el)?;
+
+    let body_el = xml_doc.CreateElement(h!("text"))?;
+    body_el.SetInnerText(&HSTRING::from(body))?;
+    binding.AppendChild(&body_el)?;
+
+    visual.AppendChild(&binding)?;
+    toast_el.AppendChild(&visual)?;
+
+    if !matches!(kind, ToastKind::Error) {
+        append_silent_audio(&xml_doc, &toast_el)?;
     }
-    toast.show()
+    xml_doc.AppendChild(&toast_el)?;
+
+    let toast = ToastNotification::CreateToastNotification(&xml_doc)?;
+    if replace_progress {
+        toast.SetTag(&HSTRING::from(PROGRESS_TOAST_TAG))?;
+        toast.SetGroup(&HSTRING::from(PROGRESS_TOAST_GROUP))?;
+    }
+
+    let notifier = ToastNotificationManager::CreateToastNotifierWithId(&HSTRING::from(app_id))?;
+    notifier.Show(&toast)?;
+    Ok(())
 }
 
 /// User actions triggered from the optional system tray menu.
@@ -386,6 +693,48 @@ mod tests {
         assert_eq!(messages[0].2, ToastKind::Progress { fraction: 0.4 });
         assert_eq!(messages[1].2, ToastKind::Success);
         assert_eq!(messages[2].2, ToastKind::Error);
+    }
+
+    #[test]
+    fn progress_session_updates_in_place_without_recreating_and_respects_dismissal() {
+        let mut session = ProgressSessionState::default();
+        assert_eq!(session.plan_progress(), ProgressDispatch::CreateInitial);
+
+        session.mark_created(APP_USER_MODEL_ID.to_string());
+        assert_eq!(
+            session.plan_progress(),
+            ProgressDispatch::UpdateInPlace {
+                app_id: APP_USER_MODEL_ID.to_string(),
+                seq: 2,
+            }
+        );
+        assert_eq!(
+            session.plan_progress(),
+            ProgressDispatch::UpdateInPlace {
+                app_id: APP_USER_MODEL_ID.to_string(),
+                seq: 3,
+            }
+        );
+
+        session.mark_dismissed();
+        assert_eq!(session.plan_progress(), ProgressDispatch::SkipDismissed);
+
+        session.clear();
+        assert_eq!(session.plan_progress(), ProgressDispatch::CreateInitial);
+    }
+
+    #[test]
+    fn ensure_notification_icon_writes_valid_png_and_formats_file_uri() {
+        let dir = tempfile::tempdir().unwrap();
+        let icon_path = dir.path().join("sub").join("icon.png");
+        let written = ensure_notification_icon_at(&icon_path).unwrap();
+        assert_eq!(written, icon_path);
+        let bytes = std::fs::read(&icon_path).unwrap();
+        assert!(bytes.starts_with(b"\x89PNG\r\n\x1a\n"));
+        assert_eq!(bytes.len(), EMBEDDED_ICON_PNG.len());
+
+        let uri = path_to_file_uri(Path::new(r"C:\Users\My User\App #1\icon.png"));
+        assert_eq!(uri, "file:///C:/Users/My%20User/App%20%231/icon.png");
     }
 
     #[test]

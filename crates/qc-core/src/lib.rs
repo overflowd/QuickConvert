@@ -25,6 +25,6 @@ pub fn core_version() -> &'static str {
 mod tests {
     #[test]
     fn workspace_links() {
-        assert_eq!(env!("CARGO_PKG_VERSION"), "0.1.0");
+        assert_eq!(env!("CARGO_PKG_VERSION"), "0.2.0");
     }
 }

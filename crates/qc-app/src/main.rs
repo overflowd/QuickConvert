@@ -7,15 +7,15 @@ mod ui_settings;
 use crate::cli::{parse_args, CliCommand};
 use crate::ui_progress::ProgressMessage;
 use qc_core::config::{AppConfig, VisibilityMode};
-use qc_core::converter::ConversionJob;
+use qc_core::converter::{ConversionJob, EngineId};
 use qc_core::format::Format;
 use qc_core::i18n::LocaleCatalog;
 use qc_core::output::{move_to_recycle_bin, ConversionOutput};
-use qc_engines::{EngineManager, EngineRouter, RouterEvent};
+use qc_engines::{engine_short_name, EngineManager, EngineRouter, RouterEvent};
 use qc_shell::{
     aggregate_invocation, max_parallelism_for, run_batch, BatchConfig, BatchRole,
     NotificationPolicy, Notifier, RegistryMenuManager, ToastKind, TrayAction, TrayHandle,
-    WindowsToastNotifier,
+    WindowsToastNotifier, SHORT_JOB_THRESHOLD_MS,
 };
 use std::path::PathBuf;
 use std::process::{Command, ExitCode};
@@ -23,10 +23,11 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    DispatchMessageW, PeekMessageW, TranslateMessage, MSG, PM_REMOVE,
+    DispatchMessageW, MessageBoxW, PeekMessageW, TranslateMessage, IDYES, MB_ICONQUESTION,
+    MB_SETFOREGROUND, MB_TOPMOST, MB_YESNO, MSG, PM_REMOVE,
 };
 
-const PROGRESS_TOAST_INTERVAL_MS: u64 = 500;
+const PROGRESS_TOAST_INTERVAL_MS: u64 = 300;
 
 fn main() -> ExitCode {
     let command = match parse_args(std::env::args()) {
@@ -53,14 +54,55 @@ fn resolve_catalog(config: &AppConfig) -> LocaleCatalog {
     LocaleCatalog::resolve(config.language, os_locale.as_deref())
 }
 
+/// Formats a target format label for Explorer's right-click submenu and the Settings UI,
+/// appending `(FFmpeg required)` / localized equivalent whenever a downloadable engine is missing.
+pub(crate) fn format_target_menu_label(
+    missing_engine: Option<EngineId>,
+    catalog: &LocaleCatalog,
+    dst: Format,
+) -> String {
+    match missing_engine {
+        Some(id) => catalog
+            .t("menu.requires_engine")
+            .replace("{fmt}", dst.display_label())
+            .replace("{engine}", engine_short_name(id)),
+        None => dst.display_label().to_string(),
+    }
+}
+
+/// Registers the production `HKCU` cascading context menu using live engine availability
+/// so missing Tier 3 engines are annotated on target entries automatically.
+pub(crate) fn sync_context_menu_registry(
+    config: &AppConfig,
+    catalog: &LocaleCatalog,
+    engine_manager: Arc<EngineManager>,
+) -> Result<usize, String> {
+    let exe_path =
+        std::env::current_exe().map_err(|e| format!("Failed to locate executable: {e}"))?;
+    let router = EngineRouter::new(config, engine_manager);
+    let mgr = RegistryMenuManager::production(RegistryMenuManager::default_tracking_file());
+    mgr.register_with_target_labels(&exe_path, config, catalog, |src, dst| {
+        format_target_menu_label(router.missing_engine_for(src, dst), catalog, dst)
+    })
+    .map_err(|e| e.to_string())
+}
+
+/// Refreshes context menu labels only if the context menu is currently registered.
+pub(crate) fn sync_context_menu_if_registered(
+    config: &AppConfig,
+    catalog: &LocaleCatalog,
+    engine_manager: Arc<EngineManager>,
+) {
+    if RegistryMenuManager::default_tracking_file().is_file() {
+        let _ = sync_context_menu_registry(config, catalog, engine_manager);
+    }
+}
+
 fn run_register() -> ExitCode {
     let config = AppConfig::load_from(&AppConfig::default_config_path());
     let catalog = resolve_catalog(&config);
-    let Ok(exe_path) = std::env::current_exe() else {
-        return ExitCode::FAILURE;
-    };
-    let manager = RegistryMenuManager::production(RegistryMenuManager::default_tracking_file());
-    match manager.register(&exe_path, &config, &catalog) {
+    let engine_manager = Arc::new(EngineManager::default_manager());
+    match sync_context_menu_registry(&config, &catalog, engine_manager) {
         Ok(_) => ExitCode::SUCCESS,
         Err(_) => ExitCode::FAILURE,
     }
@@ -85,7 +127,11 @@ fn run_convert(target: Format, path: PathBuf) -> ExitCode {
     };
 
     let engine_manager = Arc::new(EngineManager::default_manager());
-    let router = Arc::new(EngineRouter::new(&config, engine_manager));
+    let router = Arc::new(EngineRouter::new(&config, Arc::clone(&engine_manager)));
+
+    if !confirm_missing_engines(&paths, target, &router, &catalog) {
+        return ExitCode::SUCCESS;
+    }
 
     let max_workers = paths
         .iter()
@@ -104,6 +150,74 @@ fn run_convert(target: Format, path: PathBuf) -> ExitCode {
     }
 }
 
+/// Collects missing Tier 3 engines required for `paths -> target` that are not already downloading.
+fn collect_missing_engines_to_confirm(
+    paths: &[PathBuf],
+    target: Format,
+    router: &EngineRouter,
+) -> Vec<EngineId> {
+    let active_downloads = router.engine_manager().active_external_downloads();
+    let mut missing = Vec::new();
+    for p in paths {
+        let Some(src) = Format::from_path(p) else {
+            continue;
+        };
+        if let Some(id) = router.missing_engine_for(src, target) {
+            if !active_downloads.contains_key(&id) && !missing.contains(&id) {
+                missing.push(id);
+            }
+        }
+    }
+    missing
+}
+
+/// Prompts the user before downloading any missing Tier 3 engine triggered from the context menu.
+fn confirm_missing_engines(
+    paths: &[PathBuf],
+    target: Format,
+    router: &EngineRouter,
+    catalog: &LocaleCatalog,
+) -> bool {
+    let missing = collect_missing_engines_to_confirm(paths, target, router);
+    if missing.is_empty() {
+        return true;
+    }
+
+    let statuses = router.engine_manager().status_all();
+    let title = catalog.t("dialog.download_engine.title");
+
+    for id in missing {
+        let approx_mb = statuses
+            .iter()
+            .find(|s| s.spec.id == id)
+            .map(|s| s.spec.approx_size_mb)
+            .unwrap_or(0);
+        let body = catalog
+            .t("dialog.download_engine.body")
+            .replace("{engine}", engine_short_name(id))
+            .replace("{size}", &approx_mb.to_string());
+        if !prompt_yes_no_dialog(&title, &body) {
+            return false;
+        }
+    }
+    true
+}
+
+fn prompt_yes_no_dialog(title: &str, body: &str) -> bool {
+    let title_w: Vec<u16> = title.encode_utf16().chain(std::iter::once(0)).collect();
+    let body_w: Vec<u16> = body.encode_utf16().chain(std::iter::once(0)).collect();
+    // SAFETY: Both strings are valid NUL-terminated UTF-16 slices for the duration of the call.
+    let choice = unsafe {
+        MessageBoxW(
+            std::ptr::null_mut(),
+            body_w.as_ptr(),
+            title_w.as_ptr(),
+            MB_YESNO | MB_ICONQUESTION | MB_SETFOREGROUND | MB_TOPMOST,
+        )
+    };
+    choice == IDYES
+}
+
 fn run_with_progress_window(
     paths: Vec<PathBuf>,
     target: Format,
@@ -117,6 +231,9 @@ fn run_with_progress_window(
     let recycle_original = config.recycle_original;
     let cancel = Arc::new(AtomicBool::new(false));
     let worker_cancel = Arc::clone(&cancel);
+    let engine_was_downloaded = Arc::new(AtomicBool::new(false));
+    let worker_downloaded = Arc::clone(&engine_was_downloaded);
+    let worker_router = Arc::clone(&router);
     let (tx, rx) = mpsc::channel();
     let title = catalog.t("progress.title");
 
@@ -139,8 +256,9 @@ fn run_with_progress_window(
                 recycle_original,
             };
 
-            let res = router.convert(&job, &worker_cancel, &|event| match event {
+            let res = worker_router.convert(&job, &worker_cancel, &|event| match event {
                 RouterEvent::EngineDownloadStarted { engine } => {
+                    worker_downloaded.store(true, Ordering::Relaxed);
                     let _ = tx.send(ProgressMessage::EngineDownloading {
                         engine,
                         fraction: 0.0,
@@ -186,6 +304,11 @@ fn run_with_progress_window(
 
     let ui_ok = ui_progress::run_progress_window(title, rx, cancel).is_ok();
     let worker_ok = worker.join().unwrap_or(false);
+
+    if engine_was_downloaded.load(Ordering::Relaxed) {
+        sync_context_menu_if_registered(config, &catalog, Arc::clone(router.engine_manager()));
+    }
+
     if ui_ok && worker_ok {
         ExitCode::SUCCESS
     } else {
@@ -211,7 +334,8 @@ fn run_headless_batch(
     let started = Instant::now();
     let total = paths.len().max(1);
     let completed = AtomicUsize::new(0);
-    let download_notified = AtomicBool::new(false);
+    let engine_was_downloaded = AtomicBool::new(false);
+    let progress_toast_shown = AtomicBool::new(false);
     let last_progress_toast_ms = AtomicU64::new(0);
 
     let execute = || {
@@ -226,38 +350,51 @@ fn run_headless_batch(
             let res = router.convert(&job, &cancel, &|event| {
                 let elapsed_ms = started.elapsed().as_millis() as u64;
                 match event {
-                    RouterEvent::EngineDownloadStarted { .. } => {
-                        if !download_notified.swap(true, Ordering::Relaxed) {
+                    RouterEvent::EngineDownloadStarted { engine } => {
+                        engine_was_downloaded.store(true, Ordering::Relaxed);
+                        let body = catalog
+                            .t("notify.downloading_engine")
+                            .replace("{engine}", engine_short_name(engine));
+                        if !progress_toast_shown.swap(true, Ordering::Relaxed) {
+                            last_progress_toast_ms.store(elapsed_ms, Ordering::Relaxed);
                             policy.notify(
                                 &notifier,
                                 "QuickConvert",
-                                &catalog.t("notify.downloading"),
-                                ToastKind::Info,
-                                elapsed_ms,
+                                &body,
+                                ToastKind::Progress { fraction: 0.0 },
+                                elapsed_ms.max(SHORT_JOB_THRESHOLD_MS),
                             );
                         }
                     }
-                    RouterEvent::EngineDownloadProgress { fraction, .. } => {
+                    RouterEvent::EngineDownloadProgress { engine, fraction } => {
+                        let body = catalog
+                            .t("notify.downloading_engine")
+                            .replace("{engine}", engine_short_name(engine));
                         maybe_notify_progress(
                             &policy,
                             &notifier,
                             &last_progress_toast_ms,
-                            &catalog.t("notify.downloading"),
+                            &progress_toast_shown,
+                            &body,
                             fraction,
                             elapsed_ms,
+                            true,
                         );
                     }
                     RouterEvent::ConversionProgress(fraction) => {
                         let done = completed.load(Ordering::Relaxed);
                         let batch_fraction =
                             ((done as f32) + fraction.clamp(0.0, 1.0)) / total as f32;
+                        let force_show = progress_toast_shown.load(Ordering::Relaxed);
                         maybe_notify_progress(
                             &policy,
                             &notifier,
                             &last_progress_toast_ms,
+                            &progress_toast_shown,
                             &catalog.t("progress.converting"),
                             batch_fraction,
                             elapsed_ms,
+                            force_show,
                         );
                     }
                 }
@@ -295,6 +432,10 @@ fn run_headless_batch(
         execute()
     };
 
+    if engine_was_downloaded.load(Ordering::Relaxed) {
+        sync_context_menu_if_registered(config, catalog, Arc::clone(router.engine_manager()));
+    }
+
     let mut succeeded = 0usize;
     let mut failed = 0usize;
     let mut first_error = None;
@@ -310,7 +451,11 @@ fn run_headless_batch(
         }
     }
 
-    let elapsed_ms = started.elapsed().as_millis() as u64;
+    let mut elapsed_ms = started.elapsed().as_millis() as u64;
+    if progress_toast_shown.load(Ordering::Relaxed) {
+        elapsed_ms = elapsed_ms.max(SHORT_JOB_THRESHOLD_MS);
+    }
+
     if failed == 0 && succeeded > 0 {
         policy.notify(
             &notifier,
@@ -378,24 +523,34 @@ fn pump_win32_messages() {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn maybe_notify_progress(
     policy: &NotificationPolicy,
     notifier: &dyn Notifier,
     last_toast_ms: &AtomicU64,
+    progress_toast_shown: &AtomicBool,
     body: &str,
     fraction: f32,
     elapsed_ms: u64,
+    force_show: bool,
 ) {
+    let effective_elapsed = if force_show {
+        elapsed_ms.max(SHORT_JOB_THRESHOLD_MS)
+    } else {
+        elapsed_ms
+    };
     let kind = ToastKind::Progress { fraction };
-    if !policy.should_emit(kind, elapsed_ms) {
+    if !policy.should_emit(kind, effective_elapsed) {
         return;
     }
     let prev = last_toast_ms.load(Ordering::Relaxed);
-    if elapsed_ms.saturating_sub(prev) >= PROGRESS_TOAST_INTERVAL_MS
+    let first_emit = !progress_toast_shown.load(Ordering::Relaxed);
+    if (first_emit || elapsed_ms.saturating_sub(prev) >= PROGRESS_TOAST_INTERVAL_MS)
         && last_toast_ms
             .compare_exchange(prev, elapsed_ms, Ordering::Relaxed, Ordering::Relaxed)
             .is_ok()
     {
+        progress_toast_shown.store(true, Ordering::Relaxed);
         notifier.send("QuickConvert", body, kind);
     }
 }
@@ -460,6 +615,47 @@ mod tests {
         assert!(out_yaml.is_file());
         let text = std::fs::read_to_string(out_yaml).unwrap();
         assert!(text.contains("QuickConvert"));
+    }
+
+    #[test]
+    fn format_target_menu_label_annotates_missing_engine_in_en_and_tr() {
+        let en = LocaleCatalog::resolve(LanguageMode::English, None);
+        let tr = LocaleCatalog::resolve(LanguageMode::Turkish, None);
+
+        assert_eq!(format_target_menu_label(None, &en, Format::Png), "PNG");
+        assert_eq!(
+            format_target_menu_label(Some(EngineId::Ffmpeg), &en, Format::Mp3),
+            "MP3 (FFmpeg required)"
+        );
+        assert_eq!(
+            format_target_menu_label(Some(EngineId::Ffmpeg), &tr, Format::Mp3),
+            "MP3 (FFmpeg gerekir)"
+        );
+    }
+
+    #[test]
+    fn collect_missing_engines_detects_uninstalled_tier3_and_skips_tier1() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = AppConfig::default();
+        let manager = Arc::new(EngineManager::new(
+            dir.path().join("engines"),
+            "http://127.0.0.1:0/engines.json".to_string(),
+        ));
+        let router = EngineRouter::new(&config, manager);
+
+        let missing_media = collect_missing_engines_to_confirm(
+            &[PathBuf::from("clip1.mp4"), PathBuf::from("clip2.mp4")],
+            Format::Mp3,
+            &router,
+        );
+        assert_eq!(missing_media, vec![EngineId::Ffmpeg]);
+
+        let missing_builtin = collect_missing_engines_to_confirm(
+            &[PathBuf::from("photo.jpg")],
+            Format::Png,
+            &router,
+        );
+        assert!(missing_builtin.is_empty());
     }
 
     #[test]

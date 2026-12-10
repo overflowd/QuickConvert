@@ -18,7 +18,11 @@ windows-sys = { version = "0.59", features = [
     "Win32_System_Threading",
 ] }
 winreg = "0.56"
-tauri-winrt-notification = "0.8"
+windows = { version = "0.62.2", features = [
+    "Data_Xml_Dom",
+    "Foundation_Collections",
+    "UI_Notifications",
+] }
 tray-icon = { version = "0.28", default-features = false }
 
 [dev-dependencies]

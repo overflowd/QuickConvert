@@ -7,6 +7,7 @@ pub mod reg_menu;
 
 pub use batch::{aggregate_invocation, max_parallelism_for, run_batch, BatchConfig, BatchRole};
 pub use notify::{
+    ensure_notification_icon_at, ensure_notification_icon_file, notification_icon_path,
     NotificationPolicy, Notifier, ToastKind, TrayAction, TrayHandle, WindowsToastNotifier,
     APP_USER_MODEL_ID, SHORT_JOB_THRESHOLD_MS,
 };

@@ -1,3 +1,6 @@
+use crate::{
+    format_target_menu_label, sync_context_menu_if_registered, sync_context_menu_registry,
+};
 use eframe::egui;
 use qc_core::config::{AppConfig, LanguageMode, VideoPreset, VisibilityMode};
 use qc_core::converter::EngineId;
@@ -6,8 +9,9 @@ use qc_core::format::{
 };
 use qc_core::i18n::LocaleCatalog;
 use qc_engines::{
-    check_for_update, download_and_apply_update, EngineManager, EngineStatus, InstalledOffice,
-    OfficeDetector, ReleaseUpdate, UpdateCheckResult, UpdateLaunchKind, DEFAULT_RELEASES_API_URL,
+    check_for_update, download_and_apply_update, EngineManager, EngineRouter, EngineStatus,
+    ExternalDownloadState, InstalledOffice, OfficeDetector, ReleaseUpdate, UpdateCheckResult,
+    UpdateLaunchKind, DEFAULT_RELEASES_API_URL,
 };
 use qc_shell::RegistryMenuManager;
 use std::collections::{BTreeSet, HashMap};
@@ -20,6 +24,8 @@ use std::time::{Duration, Instant};
 const EMBEDDED_ICO: &[u8] = include_bytes!("../assets/quickconvert.ico");
 const STATUS_INFO_TTL: Duration = Duration::from_secs(4);
 const STATUS_ERROR_TTL: Duration = Duration::from_secs(5);
+const EXTERNAL_POLL_ACTIVE_INTERVAL: Duration = Duration::from_millis(150);
+const EXTERNAL_POLL_IDLE_INTERVAL: Duration = Duration::from_millis(400);
 
 /// Returns the maximum number of format target entries allowed in the context submenu
 /// while respecting Windows Explorer's 16-item cap.
@@ -182,6 +188,8 @@ struct SettingsApp {
     engine_statuses: Vec<EngineStatus>,
     installed_office: InstalledOffice,
     downloads: HashMap<EngineId, ActiveDownload>,
+    external_downloads: HashMap<EngineId, ExternalDownloadState>,
+    last_external_poll: Instant,
     update_state: UpdateState,
     status_message: Option<StatusBanner>,
 }
@@ -195,6 +203,7 @@ impl SettingsApp {
     ) -> Self {
         let engine_manager = Arc::new(EngineManager::default_manager());
         let engine_statuses = engine_manager.status_all();
+        let external_downloads = engine_manager.active_external_downloads();
         let installed_office = OfficeDetector::detect_installed();
         Self {
             config_path,
@@ -207,6 +216,8 @@ impl SettingsApp {
             engine_statuses,
             installed_office,
             downloads: HashMap::new(),
+            external_downloads,
+            last_external_poll: Instant::now(),
             update_state: UpdateState::Idle,
             status_message: None,
         }
@@ -259,6 +270,7 @@ impl SettingsApp {
             }
         }
 
+        let mut any_installed_changed = false;
         if !finished.is_empty() {
             for (engine_id, result) in finished {
                 if let Some(mut dl) = self.downloads.remove(&engine_id) {
@@ -268,6 +280,7 @@ impl SettingsApp {
                 }
                 match result {
                     Ok(_) => {
+                        any_installed_changed = true;
                         let installed = self.catalog.t("settings.engines.installed");
                         self.set_status(
                             format!("{}: {installed}", engine_id_label(engine_id)),
@@ -282,8 +295,42 @@ impl SettingsApp {
             self.engine_statuses = self.engine_manager.status_all();
         }
 
+        let poll_interval = if !self.external_downloads.is_empty() {
+            EXTERNAL_POLL_ACTIVE_INTERVAL
+        } else {
+            EXTERNAL_POLL_IDLE_INTERVAL
+        };
+        let now = Instant::now();
+        if now.duration_since(self.last_external_poll) >= poll_interval {
+            self.last_external_poll = now;
+            let mut latest = self.engine_manager.active_external_downloads();
+            // Do not mirror our own in-process downloads as external downloads.
+            latest.retain(|id, _| !self.downloads.contains_key(id));
+            let some_external_finished = self
+                .external_downloads
+                .keys()
+                .any(|id| !latest.contains_key(id));
+            self.external_downloads = latest;
+            if some_external_finished {
+                self.engine_statuses = self.engine_manager.status_all();
+                any_installed_changed = true;
+            }
+        }
+
+        if any_installed_changed {
+            sync_context_menu_if_registered(
+                &self.config,
+                &self.catalog,
+                Arc::clone(&self.engine_manager),
+            );
+        }
+
         if !self.downloads.is_empty() {
             ctx.request_repaint_after(Duration::from_millis(60));
+        } else if !self.external_downloads.is_empty() {
+            ctx.request_repaint_after(EXTERNAL_POLL_ACTIVE_INTERVAL);
+        } else if self.active_tab == SettingsTab::Engines {
+            ctx.request_repaint_after(EXTERNAL_POLL_IDLE_INTERVAL);
         }
     }
 
@@ -573,16 +620,11 @@ impl SettingsApp {
             return;
         }
 
-        let exe_path = match std::env::current_exe() {
-            Ok(p) => p,
-            Err(err) => {
-                self.set_status(format!("Saved config, but exe lookup failed: {err}"), true);
-                return;
-            }
-        };
-
-        let mgr = RegistryMenuManager::production(RegistryMenuManager::default_tracking_file());
-        if let Err(err) = mgr.register(&exe_path, &self.config, &new_catalog) {
+        if let Err(err) = sync_context_menu_registry(
+            &self.config,
+            &new_catalog,
+            Arc::clone(&self.engine_manager),
+        ) {
             self.set_status(format!("Saved config, registry update failed: {err}"), true);
             return;
         }
@@ -593,15 +635,11 @@ impl SettingsApp {
     }
 
     fn register_menu_now(&mut self) {
-        let exe_path = match std::env::current_exe() {
-            Ok(p) => p,
-            Err(err) => {
-                self.set_status(format!("Failed to locate executable: {err}"), true);
-                return;
-            }
-        };
-        let mgr = RegistryMenuManager::production(RegistryMenuManager::default_tracking_file());
-        match mgr.register(&exe_path, &self.config, &self.catalog) {
+        match sync_context_menu_registry(
+            &self.config,
+            &self.catalog,
+            Arc::clone(&self.engine_manager),
+        ) {
             Ok(count) => {
                 let registered = self.catalog.t("settings.status.registered");
                 self.set_status(format!("{registered} ({count})"), false);
@@ -905,20 +943,34 @@ impl SettingsApp {
             .iter()
             .map(|f| f.extension().to_string())
             .collect();
+        let router = EngineRouter::with_installed_office(
+            self.config.use_ms_office,
+            self.installed_office,
+            Arc::clone(&self.engine_manager),
+        );
+        let target_labels: Vec<(Format, String)> = allowed
+            .iter()
+            .map(|&dst| {
+                let missing = self.missing_engine_for_ui(&router, src, dst);
+                (dst, format_target_menu_label(missing, &self.catalog, dst))
+            })
+            .collect();
+        let has_engine_hint = target_labels
+            .iter()
+            .any(|(dst, label)| label.len() > dst.display_label().len());
+        let cols = if has_engine_hint { 2 } else { 4 };
 
         let mut modified = false;
-        egui::Grid::new("target_formats_grid")
-            .num_columns(4)
+        egui::Grid::new(("target_formats_grid", src, cols))
+            .num_columns(cols)
             .spacing([18.0, 6.0])
             .show(ui, |ui| {
-                for (idx, &dst) in allowed.iter().enumerate() {
+                for (idx, (dst, label)) in target_labels.iter().enumerate() {
+                    let dst = *dst;
                     let mut checked = active_set.contains(dst.extension());
                     let can_toggle = checked || current.len() < max_allowed;
                     if ui
-                        .add_enabled(
-                            can_toggle,
-                            egui::Checkbox::new(&mut checked, dst.display_label()),
-                        )
+                        .add_enabled(can_toggle, egui::Checkbox::new(&mut checked, label))
                         .changed()
                     {
                         if checked {
@@ -937,7 +989,7 @@ impl SettingsApp {
                             modified = true;
                         }
                     }
-                    if (idx + 1) % 4 == 0 {
+                    if (idx + 1) % cols == 0 {
                         ui.end_row();
                     }
                 }
@@ -945,6 +997,28 @@ impl SettingsApp {
 
         if modified {
             self.set_targets_for(src, current);
+        }
+    }
+
+    fn missing_engine_for_ui(
+        &self,
+        router: &EngineRouter,
+        src: Format,
+        dst: Format,
+    ) -> Option<EngineId> {
+        let id = router.required_engine(src, dst).ok()?;
+        match id {
+            EngineId::Builtin | EngineId::MsOffice => None,
+            EngineId::Ffmpeg
+            | EngineId::LibreOffice
+            | EngineId::PdfRenderer
+            | EngineId::ImageMagick => {
+                let installed = self
+                    .engine_statuses
+                    .iter()
+                    .any(|s| s.spec.id == id && s.installed);
+                if installed { None } else { Some(id) }
+            }
         }
     }
 
@@ -1046,16 +1120,17 @@ impl SettingsApp {
 
         let mut download_req: Option<EngineId> = None;
         let mut remove_req: Option<EngineId> = None;
+        let mut cancel_external_req: Option<EngineId> = None;
         let ctx = ui.ctx().clone();
 
         for status in &self.engine_statuses {
+            let local_dl = self.downloads.get(&status.spec.id);
+            let ext_dl = self.external_downloads.get(&status.spec.id);
+            let is_downloading = local_dl.is_some() || ext_dl.is_some();
+
             egui::Frame::group(ui.style()).show(ui, |ui| {
                 ui.horizontal_top(|ui| {
-                    let controls_w = if self.downloads.contains_key(&status.spec.id) {
-                        220.0
-                    } else {
-                        104.0
-                    };
+                    let controls_w = if is_downloading { 220.0 } else { 104.0 };
                     let text_w = (ui.available_width() - controls_w).max(180.0);
 
                     let text_resp = ui.allocate_ui_with_layout(
@@ -1075,7 +1150,13 @@ impl SettingsApp {
                                 ui.add(egui::Label::new(self.catalog.t(desc_key)).wrap());
                                 ui.add_space(2.0);
                             }
-                            let state_text = if status.installed {
+                            let state_text = if local_dl.is_none() && ext_dl.is_some() {
+                                format!(
+                                    "{} | {}",
+                                    self.catalog.t("settings.engines.downloading_external"),
+                                    status.spec.license
+                                )
+                            } else if status.installed {
                                 format!(
                                     "{} — {} | {}",
                                     self.catalog.t("settings.engines.installed"),
@@ -1104,7 +1185,7 @@ impl SettingsApp {
                         egui::vec2(right_w, card_h),
                         egui::Layout::right_to_left(egui::Align::Center),
                         |ui| {
-                            if let Some(dl) = self.downloads.get(&status.spec.id) {
+                            if let Some(dl) = local_dl {
                                 if ui
                                     .button(self.catalog.t("settings.engines.cancel"))
                                     .clicked()
@@ -1113,6 +1194,18 @@ impl SettingsApp {
                                 }
                                 ui.add(
                                     egui::ProgressBar::new(dl.fraction)
+                                        .desired_width(140.0)
+                                        .show_percentage(),
+                                );
+                            } else if let Some(ext) = ext_dl {
+                                if ui
+                                    .button(self.catalog.t("settings.engines.cancel"))
+                                    .clicked()
+                                {
+                                    cancel_external_req = Some(status.spec.id);
+                                }
+                                ui.add(
+                                    egui::ProgressBar::new(ext.fraction)
                                         .desired_width(140.0)
                                         .show_percentage(),
                                 );
@@ -1139,11 +1232,21 @@ impl SettingsApp {
         if let Some(engine_id) = download_req {
             self.start_download(engine_id, ctx);
         }
+        if let Some(engine_id) = cancel_external_req {
+            if let Err(err) = self.engine_manager.request_external_cancel(engine_id) {
+                self.set_status(format!("Cancel failed: {err}"), true);
+            }
+        }
         if let Some(engine_id) = remove_req {
             match self.engine_manager.remove_engine(engine_id) {
                 Ok(()) => {
                     self.engine_statuses = self.engine_manager.status_all();
                     self.status_message = None;
+                    sync_context_menu_if_registered(
+                        &self.config,
+                        &self.catalog,
+                        Arc::clone(&self.engine_manager),
+                    );
                 }
                 Err(err) => {
                     self.set_status(format!("Remove failed: {err}"), true);
@@ -1381,6 +1484,8 @@ mod tests {
             engine_statuses: Vec::new(),
             installed_office: InstalledOffice::default(),
             downloads: HashMap::new(),
+            external_downloads: HashMap::new(),
+            last_external_poll: Instant::now(),
             update_state: UpdateState::Idle,
             status_message: None,
         };
@@ -1445,6 +1550,8 @@ mod tests {
             engine_statuses: Vec::new(),
             installed_office: InstalledOffice::default(),
             downloads: HashMap::new(),
+            external_downloads: HashMap::new(),
+            last_external_poll: Instant::now(),
             update_state: UpdateState::Idle,
             status_message: Some(StatusBanner {
                 text: "FFmpeg: checksum mismatch: expected 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef, got fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210".to_string(),
@@ -1503,6 +1610,8 @@ mod tests {
             engine_statuses: Vec::new(),
             installed_office: InstalledOffice::default(),
             downloads: HashMap::new(),
+            external_downloads: HashMap::new(),
+            last_external_poll: Instant::now(),
             update_state: UpdateState::Idle,
             status_message: None,
         };
@@ -1595,6 +1704,8 @@ mod tests {
             engine_statuses: Vec::new(),
             installed_office: InstalledOffice::default(),
             downloads: HashMap::new(),
+            external_downloads: HashMap::new(),
+            last_external_poll: Instant::now(),
             update_state: UpdateState::Idle,
             status_message: None,
         };
@@ -1630,6 +1741,8 @@ mod tests {
             engine_statuses: statuses,
             installed_office: InstalledOffice::default(),
             downloads: HashMap::new(),
+            external_downloads: HashMap::new(),
+            last_external_poll: Instant::now(),
             update_state: UpdateState::Idle,
             status_message: None,
         };
@@ -1671,6 +1784,7 @@ mod tests {
         let en = LocaleCatalog::resolve(LanguageMode::English, None);
         let tr = LocaleCatalog::resolve(LanguageMode::Turkish, None);
         let sources = [
+            include_str!("main.rs"),
             include_str!("ui_settings.rs"),
             include_str!("ui_progress.rs"),
         ];
@@ -1688,5 +1802,76 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn context_menu_target_labels_and_external_download_render_cleanly() {
+        let dir = tempfile::tempdir().unwrap();
+        let manager = Arc::new(EngineManager::new(
+            dir.path().join("engines"),
+            "http://127.0.0.1:9/unused.json".into(),
+        ));
+        let statuses = manager.status_all();
+        let mut external_downloads = HashMap::new();
+        external_downloads.insert(
+            EngineId::Ffmpeg,
+            ExternalDownloadState {
+                engine: EngineId::Ffmpeg,
+                pid: std::process::id(),
+                fraction: 0.42,
+            },
+        );
+        let mut app = SettingsApp {
+            config_path: dir.path().join("config.json"),
+            config: AppConfig::default(),
+            os_locale: None,
+            catalog: LocaleCatalog::resolve(LanguageMode::English, None),
+            active_tab: SettingsTab::ContextMenu,
+            selected_source_format: Format::Mp4,
+            engine_manager: Arc::clone(&manager),
+            engine_statuses: statuses,
+            installed_office: InstalledOffice::default(),
+            downloads: HashMap::new(),
+            external_downloads,
+            last_external_poll: Instant::now(),
+            update_state: UpdateState::Idle,
+            status_message: None,
+        };
+
+        let router = EngineRouter::with_installed_office(
+            app.config.use_ms_office,
+            app.installed_office,
+            Arc::clone(&manager),
+        );
+        assert_eq!(
+            app.missing_engine_for_ui(&router, Format::Mp4, Format::Mp3),
+            Some(EngineId::Ffmpeg)
+        );
+        assert_eq!(
+            app.missing_engine_for_ui(&router, Format::Jpg, Format::Png),
+            None
+        );
+
+        let ctx = egui::Context::default();
+        let raw_input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(560.0, 440.0),
+            )),
+            ..Default::default()
+        };
+        let mut full_output = ctx.run_ui(raw_input.clone(), |ui| {
+            egui::CentralPanel::default().show(ui, |ui| {
+                app.render_context_menu_tab(ui);
+            });
+        });
+        full_output.textures_delta.clear();
+
+        let mut full_output_engines = ctx.run_ui(raw_input, |ui| {
+            egui::CentralPanel::default().show(ui, |ui| {
+                app.render_engines_tab(ui);
+            });
+        });
+        full_output_engines.textures_delta.clear();
     }
 }

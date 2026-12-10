@@ -1,7 +1,9 @@
 //! `HKCU` classic Windows Explorer cascading context menu registration and
 //! manifest-tracked cleanup.
 
-use crate::notify::APP_USER_MODEL_ID;
+use crate::notify::{
+    ensure_notification_icon_at, notification_icon_path, APP_USER_MODEL_ID,
+};
 use qc_core::config::AppConfig;
 use qc_core::format::{registry_input_extensions, Format, MAX_SUBMENU_ITEMS};
 use qc_core::i18n::LocaleCatalog;
@@ -23,6 +25,7 @@ pub const PRODUCTION_ROOT_SUBKEY: &str = r"Software\Classes\SystemFileAssociatio
 pub const PRODUCTION_AUMID_SUBKEY: &str = r"Software\Classes\AppUserModelId\QuickConvert.App";
 
 const APP_DISPLAY_NAME: &str = "QuickConvert";
+const APP_ICON_BG_COLOR: &str = "FF0D9488";
 
 /// `CommandFlags` value (`ECF_SEPARATORBEFORE`) that draws a separator above the item.
 const COMMAND_FLAG_SEPARATOR_BEFORE: u32 = 0x20;
@@ -51,6 +54,7 @@ pub struct RegistryMenuManager {
     root_subkey: String,
     aumid_subkey: String,
     tracking_file: PathBuf,
+    notification_icon_path: PathBuf,
 }
 
 impl RegistryMenuManager {
@@ -60,6 +64,7 @@ impl RegistryMenuManager {
             root_subkey: PRODUCTION_ROOT_SUBKEY.to_string(),
             aumid_subkey: PRODUCTION_AUMID_SUBKEY.to_string(),
             tracking_file,
+            notification_icon_path: notification_icon_path(),
         }
     }
 
@@ -85,10 +90,16 @@ impl RegistryMenuManager {
         } else {
             format!(r"{trimmed}\_AppUserModelId\{APP_USER_MODEL_ID}")
         };
+        let notification_icon_path = tracking_file
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."))
+            .join("icon.png");
         Self {
             root_subkey: trimmed,
             aumid_subkey,
             tracking_file,
+            notification_icon_path,
         }
     }
 
@@ -105,12 +116,29 @@ impl RegistryMenuManager {
         config: &AppConfig,
         catalog: &LocaleCatalog,
     ) -> Result<usize, ShellError> {
+        self.register_with_target_labels(exe_path, config, catalog, |_, target| {
+            target.display_label().to_string()
+        })
+    }
+
+    /// Registers cascading `QuickConvert` verbs with custom per-(source, target) submenu labels
+    /// (for example appending `(FFmpeg required)` when a Tier 3 engine is not installed).
+    pub fn register_with_target_labels<F>(
+        &self,
+        exe_path: &Path,
+        config: &AppConfig,
+        catalog: &LocaleCatalog,
+        label_for: F,
+    ) -> Result<usize, ShellError>
+    where
+        F: Fn(Format, Format) -> String,
+    {
         let exe_str = validate_exe_path(exe_path)?;
         let prev_tracked = load_tracked_extensions(&self.tracking_file);
 
         let max_targets =
             MAX_SUBMENU_ITEMS.saturating_sub(usize::from(config.show_settings_in_menu));
-        let mut active_entries: Vec<(String, Vec<Format>)> = Vec::new();
+        let mut active_entries: Vec<(String, Format, Vec<Format>)> = Vec::new();
         let mut active_set: BTreeSet<String> = BTreeSet::new();
 
         for ext in registry_input_extensions() {
@@ -127,15 +155,26 @@ impl RegistryMenuManager {
             }
             let normalized = normalize_ext(ext);
             if active_set.insert(normalized.clone()) {
-                active_entries.push((normalized, targets));
+                active_entries.push((normalized, fmt, targets));
             }
         }
 
         let hkcu = RegKey::predef(HKEY_CURRENT_USER);
 
+        let icon_uri_value = ensure_notification_icon_at(&self.notification_icon_path)
+            .ok()
+            .and_then(|p| p.to_str().map(str::to_owned))
+            .unwrap_or_else(|| exe_str.to_string());
+
         let (aumid_key, _) = create_reg_key(&hkcu, &self.aumid_subkey)?;
         set_reg_value(&aumid_key, "DisplayName", &APP_DISPLAY_NAME, &self.aumid_subkey)?;
-        set_reg_value(&aumid_key, "IconUri", &exe_str, &self.aumid_subkey)?;
+        set_reg_value(&aumid_key, "IconUri", &icon_uri_value, &self.aumid_subkey)?;
+        set_reg_value(
+            &aumid_key,
+            "IconBackgroundColor",
+            &APP_ICON_BG_COLOR,
+            &self.aumid_subkey,
+        )?;
 
         // Remove stale verb keys for any previously tracked or known extension now disabled.
         let mut candidates = prev_tracked;
@@ -154,7 +193,7 @@ impl RegistryMenuManager {
         let icon_value = format!("\"{exe_str}\",0");
         let settings_cmd = format!("\"{exe_str}\" settings");
 
-        for (ext, targets) in &active_entries {
+        for (ext, src_fmt, targets) in &active_entries {
             let verb_path = verb_subkey_path(&self.root_subkey, ext);
             let submenu_root_path = format!(r"{verb_path}\shell");
 
@@ -174,9 +213,10 @@ impl RegistryMenuManager {
                     "\"{exe_str}\" convert --to {} \"%1\"",
                     target.extension()
                 );
+                let item_label = label_for(*src_fmt, *target);
 
                 let (item_key, _) = create_reg_key(&hkcu, &item_path)?;
-                set_reg_value(&item_key, "MUIVerb", &target.display_label(), &item_path)?;
+                set_reg_value(&item_key, "MUIVerb", &item_label, &item_path)?;
 
                 let (cmd_key, _) = create_reg_key(&hkcu, &cmd_path)?;
                 set_reg_value(&cmd_key, "", &cmd_value, &cmd_path)?;

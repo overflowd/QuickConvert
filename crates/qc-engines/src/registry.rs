@@ -21,6 +21,18 @@ pub enum RouterEvent {
     ConversionProgress(f32),
 }
 
+/// Human-readable short display name for an engine (used in context menu & UI badges).
+pub fn engine_short_name(id: EngineId) -> &'static str {
+    match id {
+        EngineId::Builtin => "Built-in",
+        EngineId::MsOffice => "Microsoft Office",
+        EngineId::Ffmpeg => "FFmpeg",
+        EngineId::LibreOffice => "LibreOffice",
+        EngineId::PdfRenderer => "Poppler",
+        EngineId::ImageMagick => "ImageMagick",
+    }
+}
+
 /// Routes conversions across Tier 1, Tier 2, and Tier 3 engines using user settings and host capabilities.
 #[derive(Debug, Clone)]
 pub struct EngineRouter {
@@ -29,6 +41,7 @@ pub struct EngineRouter {
     tier1_archive: Tier1ArchiveConverter,
     tier2_office: Tier2OfficeConverter,
     tier3_cli: CliEngineConverter,
+    manager: Arc<EngineManager>,
     use_ms_office: bool,
 }
 
@@ -53,9 +66,33 @@ impl EngineRouter {
             tier1_data: Tier1DataConverter,
             tier1_archive: Tier1ArchiveConverter,
             tier2_office: Tier2OfficeConverter::new(installed_office),
-            tier3_cli: CliEngineConverter::new(manager),
+            tier3_cli: CliEngineConverter::new(Arc::clone(&manager)),
+            manager,
             use_ms_office,
         }
+    }
+
+    /// Returns the missing downloadable Tier 3 engine for `src -> dst`, or `None` if ready offline.
+    pub fn missing_engine_for(&self, src: Format, dst: Format) -> Option<EngineId> {
+        let engine = self.required_engine(src, dst).ok()?;
+        match engine {
+            EngineId::Builtin | EngineId::MsOffice => None,
+            EngineId::Ffmpeg
+            | EngineId::LibreOffice
+            | EngineId::PdfRenderer
+            | EngineId::ImageMagick => {
+                if self.manager.executable_path(engine).is_some() {
+                    None
+                } else {
+                    Some(engine)
+                }
+            }
+        }
+    }
+
+    /// Returns a reference to the underlying Tier 3 engine manager.
+    pub fn engine_manager(&self) -> &Arc<EngineManager> {
+        &self.manager
     }
 
     /// Resolves the highest-priority engine for `src -> dst` (Tier 1 -> Tier 2 -> Tier 3).

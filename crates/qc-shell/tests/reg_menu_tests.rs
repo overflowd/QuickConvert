@@ -1,5 +1,5 @@
 use qc_core::config::{AppConfig, LanguageMode};
-use qc_core::format::{Category, MAX_SUBMENU_ITEMS};
+use qc_core::format::{Category, Format, MAX_SUBMENU_ITEMS};
 use qc_core::i18n::LocaleCatalog;
 use qc_shell::{
     RegistryMenuManager, ShellError, APP_USER_MODEL_ID, PRODUCTION_AUMID_SUBKEY,
@@ -101,11 +101,19 @@ fn register_writes_cascading_menu_quotes_unicode_exe_and_enforces_16_item_cap() 
         .expect("open QuickConvert.App AUMID key");
     let display_name: String = aumid_key.get_value("DisplayName").expect("DisplayName");
     let icon_uri: String = aumid_key.get_value("IconUri").expect("IconUri");
+    let icon_bg: String = aumid_key
+        .get_value("IconBackgroundColor")
+        .expect("IconBackgroundColor");
     assert_eq!(display_name, "QuickConvert");
-    assert_eq!(
-        icon_uri,
-        r"C:\Users\Şükrü\App Data\QuickConvert\quickconvert.exe"
+    assert!(
+        icon_uri.ends_with("icon.png"),
+        "expected AUMID IconUri to point to PNG icon, got {icon_uri}"
     );
+    assert!(
+        Path::new(&icon_uri).is_file(),
+        "extracted PNG icon must exist on disk: {icon_uri}"
+    );
+    assert_eq!(icon_bg, "FF0D9488");
 
     // Verify .jpg\shell\QuickConvert metadata and quoting.
     let jpg_verb_path = format!(r"{}\.jpg\shell\{VERB_NAME}", root.subkey);
@@ -349,4 +357,50 @@ fn rejects_invalid_exe_paths_and_exposes_production_constants() {
 
     let default_tracking = RegistryMenuManager::default_tracking_file();
     assert!(default_tracking.ends_with(Path::new("QuickConvert").join("registered_exts.json")));
+}
+
+#[test]
+fn register_with_target_labels_writes_missing_engine_hints_and_clears_on_reregister() {
+    let root = TestRegistryRoot::new();
+    let manager = root.manager();
+    let hkcu = RegKey::predef(HKEY_CURRENT_USER);
+    let exe_path = Path::new(r"C:\QuickConvert\quickconvert.exe");
+    let catalog = LocaleCatalog::resolve(LanguageMode::English, Some("en-US"));
+
+    let mut custom = BTreeMap::new();
+    custom.insert("mp4".to_string(), vec!["mp3".into()]);
+    let config = AppConfig {
+        enabled_categories: vec![Category::AudioVideo],
+        custom_targets: custom,
+        ..Default::default()
+    };
+
+    manager
+        .register_with_target_labels(exe_path, &config, &catalog, |src, dst| {
+            if src == Format::Mp4 && dst == Format::Mp3 {
+                "MP3 (FFmpeg required)".to_string()
+            } else {
+                dst.display_label().to_string()
+            }
+        })
+        .expect("register with missing engine label");
+
+    let item_path = format!(r"{}\.mp4\shell\{VERB_NAME}\shell\01_mp3", root.subkey);
+    let label_before: String = hkcu
+        .open_subkey_with_flags(&item_path, KEY_READ)
+        .expect("open 01_mp3")
+        .get_value("MUIVerb")
+        .expect("MUIVerb");
+    assert_eq!(label_before, "MP3 (FFmpeg required)");
+
+    // Simulate engine installed: re-registering removes the suffix cleanly.
+    manager
+        .register(exe_path, &config, &catalog)
+        .expect("re-register with default labels");
+    let label_after: String = hkcu
+        .open_subkey_with_flags(&item_path, KEY_READ)
+        .expect("reopen 01_mp3")
+        .get_value("MUIVerb")
+        .expect("MUIVerb");
+    assert_eq!(label_after, "MP3");
 }

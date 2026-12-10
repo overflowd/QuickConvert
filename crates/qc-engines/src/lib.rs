@@ -18,12 +18,12 @@ pub use data_conv::Tier1DataConverter;
 pub use image_conv::Tier1ImageConverter;
 pub use manifest::{
     EngineDownloadError, EngineManager, EngineManifest, EngineSpec, EngineStatus,
-    DEFAULT_MANIFEST_URL,
+    ExternalDownloadState, DEFAULT_MANIFEST_URL,
 };
 pub use office_com::{
     InstalledOffice, OfficeApp, OfficeCommandSpec, OfficeDetector, Tier2OfficeConverter,
 };
-pub use registry::{EngineRouter, RouterEvent};
+pub use registry::{engine_short_name, EngineRouter, RouterEvent};
 pub use updater::{
     check_for_update, download_and_apply_update, is_installed_build, is_newer_version,
     parse_semver, ReleaseUpdate, UpdateCheckResult, UpdateError, UpdateLaunchKind,

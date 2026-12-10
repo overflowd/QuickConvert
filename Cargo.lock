@@ -3012,7 +3012,7 @@ checksum = "d55d956fa96f5ec02be2e13af0e20391a5aa83d6a074e3ad368959d0fab299ea"
 
 [[package]]
 name = "qc-app"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "eframe",
  "qc-core",
@@ -3024,7 +3024,7 @@ dependencies = [
 
 [[package]]
 name = "qc-core"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -3036,7 +3036,7 @@ dependencies = [
 
 [[package]]
 name = "qc-engines"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "csv",
  "flate2",
@@ -3057,21 +3057,22 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.21",
  "tiff",
+ "windows-sys 0.59.0",
  "winreg",
  "zip",
 ]
 
 [[package]]
 name = "qc-shell"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "qc-core",
  "serde",
  "serde_json",
- "tauri-winrt-notification",
  "tempfile",
  "thiserror 2.0.21",
  "tray-icon",
+ "windows",
  "windows-sys 0.59.0",
  "winreg",
 ]
@@ -3801,17 +3802,6 @@ name = "target-features"
 version = "0.1.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c1bbb9f3c5c463a01705937a24fdabc5047929ac764b2d5b9cf681c1f5041ed5"
-
-[[package]]
-name = "tauri-winrt-notification"
-version = "0.8.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f37a6c354fd28fc9e322ed9bd47e3959576dad28c9d58ea1cf888cce1c7ccb36"
-dependencies = [
- "thiserror 2.0.21",
- "windows",
- "windows-version",
-]
 
 [[package]]
 name = "tempfile"
@@ -4607,15 +4597,6 @@ name = "windows-threading"
 version = "0.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3949bd5b99cafdf1c7ca86b43ca564028dfe27d66958f2470940f73d86d75b37"
-dependencies = [
- "windows-link 0.2.1",
-]
-
-[[package]]
-name = "windows-version"
-version = "0.1.7"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e4060a1da109b9d0326b7262c8e12c84df67cc0dbc9e33cf49e01ccc2eb63631"
 dependencies = [
  "windows-link 0.2.1",
 ]

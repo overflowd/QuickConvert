@@ -12,7 +12,12 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
+use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, STILL_ACTIVE};
+use windows_sys::Win32::System::Threading::{
+    CreateMutexW, GetExitCodeProcess, OpenProcess, ReleaseMutex, WaitForSingleObject,
+    PROCESS_QUERY_LIMITED_INFORMATION,
+};
 use zip::ZipArchive;
 
 /// Default remote manifest URL hosted in the QuickConvert GitHub repository.
@@ -23,7 +28,10 @@ const EMBEDDED_MANIFEST_JSON: &str = include_str!("../../../engines.json");
 const MANIFEST_TIMEOUT: Duration = Duration::from_secs(5);
 const DOWNLOAD_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const DOWNLOAD_READ_TIMEOUT: Duration = Duration::from_secs(30);
-const DOWNLOAD_CHUNK_SIZE: usize = 64 * 1024;
+const DOWNLOAD_CHUNK_SIZE: usize = 256 * 1024;
+const WRITE_BUFFER_SIZE: usize = 1024 * 1024;
+const PROGRESS_THROTTLE: Duration = Duration::from_millis(100);
+const EXTERNAL_PROGRESS_INTERVAL: Duration = Duration::from_millis(150);
 const MAX_MANIFEST_BYTES: u64 = 1024 * 1024;
 const MAX_EXTRACTED_BYTES: u64 = 4 * 1024 * 1024 * 1024;
 
@@ -56,6 +64,14 @@ pub struct EngineStatus {
     pub installed: bool,
     pub executable_path: Option<PathBuf>,
     pub disk_bytes: u64,
+}
+
+/// Live download progress published by another QuickConvert process (e.g. context menu).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ExternalDownloadState {
+    pub engine: EngineId,
+    pub pid: u32,
+    pub fraction: f32,
 }
 
 /// Typed errors surfaced while validating, downloading, verifying, or extracting engines.
@@ -207,6 +223,8 @@ impl EngineManager {
         let _install_guard = install_lock
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let slug = engine_slug(id);
+        let _cross_proc_lock = acquire_cross_process_engine_lock(&self.cache_root, slug);
 
         if let Some(existing) = self.executable_path(id) {
             on_progress(1.0);
@@ -224,8 +242,31 @@ impl EngineManager {
 
         let exe_rel_path = validate_spec(&spec)?;
         let pkg_kind = PackageKind::from_url(&spec.url);
-        let slug = engine_slug(id);
         std::fs::create_dir_all(&self.cache_root)?;
+
+        let progress_guard = DownloadProgressGuard::new(&self.cache_root, id, slug);
+        progress_guard.publish(0.0);
+
+        let combined_cancel = AtomicBool::new(false);
+        let cancel_flag_path = cancel_flag_file(&self.cache_root, slug);
+        let check_all_cancel = || -> bool {
+            if cancel.load(Ordering::Relaxed)
+                || combined_cancel.load(Ordering::Relaxed)
+                || cancel_flag_path.exists()
+            {
+                combined_cancel.store(true, Ordering::Relaxed);
+                true
+            } else {
+                false
+            }
+        };
+        let forward_progress = |frac: f32| {
+            progress_guard.publish(frac);
+            if check_all_cancel() {
+                return;
+            }
+            on_progress(frac);
+        };
 
         let (dl_guard, dl_file) =
             TempFileGuard::new_in(&self.cache_root, &format!(".dl-{slug}"), pkg_kind.ext())?;
@@ -234,10 +275,13 @@ impl EngineManager {
             dl_file,
             self.download_read_timeout,
             cancel,
-            on_progress,
+            &cancel_flag_path,
+            &forward_progress,
         )?;
 
-        check_cancelled(cancel)?;
+        if check_all_cancel() {
+            return Err(EngineDownloadError::Cancelled);
+        }
 
         let expected_sha256 = spec.sha256.to_ascii_lowercase();
         if actual_sha256 != expected_sha256 {
@@ -247,7 +291,9 @@ impl EngineManager {
             });
         }
 
-        check_cancelled(cancel)?;
+        if check_all_cancel() {
+            return Err(EngineDownloadError::Cancelled);
+        }
 
         let mut staging_guard =
             TempDirGuard::new_in(&self.cache_root, &format!(".extract-{slug}"))?;
@@ -256,11 +302,14 @@ impl EngineManager {
             dl_guard.path(),
             staging_guard.path(),
             cancel,
-            on_progress,
+            &cancel_flag_path,
+            &forward_progress,
         )?;
         drop(dl_guard);
 
-        check_cancelled(cancel)?;
+        if check_all_cancel() {
+            return Err(EngineDownloadError::Cancelled);
+        }
 
         let staged_exe = staging_guard.path().join(&exe_rel_path);
         if !staged_exe.is_file() {
@@ -272,9 +321,49 @@ impl EngineManager {
         let final_dir = self.cache_root.join(slug);
         atomic_replace_dir(staging_guard.path(), &final_dir, &self.cache_root, slug)?;
         staging_guard.disarm();
+        drop(progress_guard);
 
         on_progress(1.0);
         Ok(final_dir.join(exe_rel_path))
+    }
+
+    /// Returns Tier 3 engines currently being downloaded by other live QuickConvert processes.
+    /// Automatically prunes stale `.progress-*` files left by exited processes.
+    pub fn active_external_downloads(&self) -> HashMap<EngineId, ExternalDownloadState> {
+        let mut active = HashMap::new();
+        let my_pid = std::process::id();
+        for id in [
+            EngineId::Ffmpeg,
+            EngineId::LibreOffice,
+            EngineId::PdfRenderer,
+            EngineId::ImageMagick,
+        ] {
+            let slug = engine_slug(id);
+            let path = progress_state_file(&self.cache_root, slug);
+            let Ok(raw) = std::fs::read_to_string(&path) else {
+                continue;
+            };
+            let Ok(state) = serde_json::from_str::<ExternalDownloadState>(&raw) else {
+                continue;
+            };
+            if state.pid == my_pid {
+                continue;
+            }
+            if is_process_alive(state.pid) {
+                active.insert(id, state);
+            } else {
+                let _ = std::fs::remove_file(&path);
+                let _ = std::fs::remove_file(cancel_flag_file(&self.cache_root, slug));
+            }
+        }
+        active
+    }
+
+    /// Signals a cross-process cancellation request for an external download of `id`.
+    pub fn request_external_cancel(&self, id: EngineId) -> io::Result<()> {
+        std::fs::create_dir_all(&self.cache_root)?;
+        let path = cancel_flag_file(&self.cache_root, engine_slug(id));
+        std::fs::write(path, b"cancel")
     }
 
     /// Removes the cached installation directory for `id`, succeeding if already absent.
@@ -389,9 +478,10 @@ fn download_and_hash(
     file: File,
     read_timeout: Duration,
     cancel: &AtomicBool,
+    cancel_flag_path: &Path,
     on_progress: &dyn Fn(f32),
 ) -> Result<String, EngineDownloadError> {
-    check_cancelled(cancel)?;
+    check_cancelled_or_flag(cancel, cancel_flag_path)?;
 
     // `reqwest::blocking::ClientBuilder::timeout` applies per operation (response header wait and
     // each `Response::read` chunk), preventing stalled sockets without capping steady multi-chunk
@@ -413,10 +503,12 @@ fn download_and_hash(
         .filter(|&n| n > 0)
         .unwrap_or_else(|| u64::from(spec.approx_size_mb).saturating_mul(1024 * 1024));
 
-    let mut writer = BufWriter::new(file);
+    let mut writer = BufWriter::with_capacity(WRITE_BUFFER_SIZE, file);
     let mut hasher = Sha256::new();
-    let mut buf = [0u8; DOWNLOAD_CHUNK_SIZE];
+    let mut buf = vec![0u8; DOWNLOAD_CHUNK_SIZE];
     let mut downloaded: u64 = 0;
+    let mut last_report = Instant::now();
+    let mut last_fraction: f32 = -1.0;
 
     loop {
         check_cancelled(cancel)?;
@@ -426,7 +518,6 @@ fn download_and_hash(
         if n == 0 {
             break;
         }
-        check_cancelled(cancel)?;
         hasher.update(&buf[..n]);
         writer.write_all(&buf[..n])?;
         downloaded = downloaded.saturating_add(n as u64);
@@ -436,9 +527,20 @@ fn download_and_hash(
         } else {
             0.1
         };
-        on_progress(fraction);
+        let now = Instant::now();
+        if last_fraction < 0.0
+            || now.duration_since(last_report) >= PROGRESS_THROTTLE
+            || (fraction - last_fraction).abs() >= 0.01
+        {
+            check_cancelled_or_flag(cancel, cancel_flag_path)?;
+            on_progress(fraction);
+            last_report = now;
+            last_fraction = fraction;
+        }
     }
 
+    check_cancelled_or_flag(cancel, cancel_flag_path)?;
+    on_progress(0.85);
     writer.flush()?;
     Ok(hex::encode(hasher.finalize()))
 }
@@ -484,6 +586,7 @@ fn system32_exe(name: &str) -> PathBuf {
 fn run_hidden_with_cancel(
     mut cmd: Command,
     cancel: &AtomicBool,
+    cancel_flag_path: &Path,
     label: &str,
 ) -> Result<(), EngineDownloadError> {
     let mut child = cmd
@@ -495,7 +598,7 @@ fn run_hidden_with_cancel(
         .map_err(|e| EngineDownloadError::InvalidArchive(format!("failed to start {label}: {e}")))?;
 
     loop {
-        if cancel.load(Ordering::Relaxed) {
+        if cancel.load(Ordering::Relaxed) || cancel_flag_path.exists() {
             let _ = child.kill();
             let _ = child.wait();
             return Err(EngineDownloadError::Cancelled);
@@ -526,14 +629,19 @@ fn extract_verified_package(
     archive_path: &Path,
     staging_dir: &Path,
     cancel: &AtomicBool,
+    cancel_flag_path: &Path,
     on_progress: &dyn Fn(f32),
 ) -> Result<(), EngineDownloadError> {
     match kind {
-        PackageKind::Zip => extract_verified_zip(archive_path, staging_dir, cancel, on_progress),
-        PackageKind::SevenZ => {
-            extract_verified_7z(archive_path, staging_dir, cancel, on_progress)
+        PackageKind::Zip => {
+            extract_verified_zip(archive_path, staging_dir, cancel, cancel_flag_path, on_progress)
         }
-        PackageKind::Msi => extract_verified_msi(archive_path, staging_dir, cancel, on_progress),
+        PackageKind::SevenZ => {
+            extract_verified_7z(archive_path, staging_dir, cancel, cancel_flag_path, on_progress)
+        }
+        PackageKind::Msi => {
+            extract_verified_msi(archive_path, staging_dir, cancel, cancel_flag_path, on_progress)
+        }
     }
 }
 
@@ -541,9 +649,10 @@ fn extract_verified_7z(
     archive_path: &Path,
     staging_dir: &Path,
     cancel: &AtomicBool,
+    cancel_flag_path: &Path,
     on_progress: &dyn Fn(f32),
 ) -> Result<(), EngineDownloadError> {
-    check_cancelled(cancel)?;
+    check_cancelled_or_flag(cancel, cancel_flag_path)?;
     let tar_exe = system32_exe("tar.exe");
 
     // Pre-validate every member path via `tar -tf` before extracting to block traversal/ADS vectors.
@@ -578,7 +687,7 @@ fn extract_verified_7z(
         .arg(archive_path)
         .arg("-C")
         .arg(staging_dir);
-    run_hidden_with_cancel(extract, cancel, "tar.exe")?;
+    run_hidden_with_cancel(extract, cancel, cancel_flag_path, "tar.exe")?;
     on_progress(0.98);
     Ok(())
 }
@@ -587,9 +696,10 @@ fn extract_verified_msi(
     msi_path: &Path,
     staging_dir: &Path,
     cancel: &AtomicBool,
+    cancel_flag_path: &Path,
     on_progress: &dyn Fn(f32),
 ) -> Result<(), EngineDownloadError> {
-    check_cancelled(cancel)?;
+    check_cancelled_or_flag(cancel, cancel_flag_path)?;
     let abs_msi = std::path::absolute(msi_path)?;
     let abs_staging = std::path::absolute(staging_dir)?;
     let msiexec = system32_exe("msiexec.exe");
@@ -599,7 +709,7 @@ fn extract_verified_msi(
     target_arg.push(abs_staging.as_os_str());
     let mut cmd = Command::new(&msiexec);
     cmd.arg("/a").arg(&abs_msi).arg("/qn").arg(target_arg);
-    run_hidden_with_cancel(cmd, cancel, "msiexec.exe")?;
+    run_hidden_with_cancel(cmd, cancel, cancel_flag_path, "msiexec.exe")?;
 
     // Remove the redundant MSI copy that `msiexec /a` places at the root of TARGETDIR.
     if let Ok(entries) = std::fs::read_dir(&abs_staging) {
@@ -623,6 +733,7 @@ fn extract_verified_zip(
     zip_path: &Path,
     staging_dir: &Path,
     cancel: &AtomicBool,
+    cancel_flag_path: &Path,
     on_progress: &dyn Fn(f32),
 ) -> Result<(), EngineDownloadError> {
     let file = File::open(zip_path)?;
@@ -631,10 +742,11 @@ fn extract_verified_zip(
 
     let total_entries = archive.len();
     let mut total_extracted_bytes: u64 = 0;
-    let mut buf = [0u8; DOWNLOAD_CHUNK_SIZE];
+    let mut buf = vec![0u8; DOWNLOAD_CHUNK_SIZE];
+    let mut last_report = Instant::now();
 
     for idx in 0..total_entries {
-        check_cancelled(cancel)?;
+        check_cancelled_or_flag(cancel, cancel_flag_path)?;
         let mut entry = archive
             .by_index(idx)
             .map_err(|e| EngineDownloadError::InvalidArchive(format!("invalid ZIP entry: {e}")))?;
@@ -690,13 +802,146 @@ fn extract_verified_zip(
             writer.flush()?;
         }
 
-        if total_entries > 0 {
+        if total_entries > 0
+            && (idx + 1 == total_entries || last_report.elapsed() >= PROGRESS_THROTTLE)
+        {
             let frac = 0.85 + 0.13 * ((idx + 1) as f32 / total_entries as f32);
             on_progress(frac);
+            last_report = Instant::now();
         }
     }
 
     Ok(())
+}
+
+fn check_cancelled_or_flag(
+    cancel: &AtomicBool,
+    cancel_flag_path: &Path,
+) -> Result<(), EngineDownloadError> {
+    check_cancelled(cancel)?;
+    if cancel_flag_path.exists() {
+        return Err(EngineDownloadError::Cancelled);
+    }
+    Ok(())
+}
+
+fn progress_state_file(cache_root: &Path, slug: &str) -> PathBuf {
+    cache_root.join(format!(".progress-{slug}.json"))
+}
+
+fn cancel_flag_file(cache_root: &Path, slug: &str) -> PathBuf {
+    cache_root.join(format!(".cancel-{slug}.flag"))
+}
+
+struct DownloadProgressGuard {
+    progress_path: PathBuf,
+    cancel_path: PathBuf,
+    engine: EngineId,
+    last_write: Mutex<Option<Instant>>,
+}
+
+impl DownloadProgressGuard {
+    fn new(cache_root: &Path, engine: EngineId, slug: &str) -> Self {
+        let progress_path = progress_state_file(cache_root, slug);
+        let cancel_path = cancel_flag_file(cache_root, slug);
+        let _ = std::fs::remove_file(&cancel_path);
+        Self {
+            progress_path,
+            cancel_path,
+            engine,
+            last_write: Mutex::new(None),
+        }
+    }
+
+    fn publish(&self, fraction: f32) {
+        let mut last = self
+            .last_write
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let now = Instant::now();
+        if let Some(prev) = *last {
+            if fraction < 0.99 && now.duration_since(prev) < EXTERNAL_PROGRESS_INTERVAL {
+                return;
+            }
+        }
+        *last = Some(now);
+        drop(last);
+
+        let state = ExternalDownloadState {
+            engine: self.engine,
+            pid: std::process::id(),
+            fraction: fraction.clamp(0.0, 1.0),
+        };
+        if let Ok(json) = serde_json::to_vec(&state) {
+            let _ = std::fs::write(&self.progress_path, json);
+        }
+    }
+}
+
+impl Drop for DownloadProgressGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.progress_path);
+        let _ = std::fs::remove_file(&self.cancel_path);
+    }
+}
+
+fn is_process_alive(pid: u32) -> bool {
+    if pid == 0 {
+        return false;
+    }
+    // SAFETY: Win32 `OpenProcess` + `GetExitCodeProcess` + `CloseHandle` with owned handle.
+    unsafe {
+        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if handle.is_null() {
+            return false;
+        }
+        let mut exit_code: u32 = 0;
+        let ok = GetExitCodeProcess(handle, &mut exit_code);
+        CloseHandle(handle);
+        ok != 0 && exit_code == STILL_ACTIVE as u32
+    }
+}
+
+struct CrossProcessMutexGuard {
+    handle: HANDLE,
+}
+
+impl Drop for CrossProcessMutexGuard {
+    fn drop(&mut self) {
+        if !self.handle.is_null() {
+            // SAFETY: handle was acquired by this thread via `CreateMutexW` + `WaitForSingleObject`.
+            unsafe {
+                ReleaseMutex(self.handle);
+                CloseHandle(self.handle);
+            }
+        }
+    }
+}
+
+fn acquire_cross_process_engine_lock(
+    cache_root: &Path,
+    slug: &str,
+) -> Option<CrossProcessMutexGuard> {
+    let mut hasher = Sha256::new();
+    hasher.update(cache_root.to_string_lossy().as_bytes());
+    let root_tag = &hex::encode(hasher.finalize())[..12];
+    let name = format!("Local\\QuickConvert-engine-{root_tag}-{slug}\0");
+    let wide: Vec<u16> = name.encode_utf16().collect();
+
+    // SAFETY: `wide` is NUL-terminated UTF-16; handle is released/closed in `Drop`.
+    unsafe {
+        let handle = CreateMutexW(std::ptr::null(), 0, wide.as_ptr());
+        if handle.is_null() {
+            return None;
+        }
+        let wait = WaitForSingleObject(handle, 120_000);
+        if wait == 0 || wait == 0x80 {
+            Some(CrossProcessMutexGuard { handle })
+        } else {
+            CloseHandle(handle);
+            None
+        }
+    }
 }
 
 /// Validates and normalizes an archive-relative member path, rejecting all Zip-Slip and Windows escape vectors.
@@ -1002,7 +1247,8 @@ mod tests {
         let out_dir = dir.path().join("out");
         std::fs::create_dir_all(&out_dir).unwrap();
         let cancel = AtomicBool::new(false);
-        extract_verified_7z(&archive_7z, &out_dir, &cancel, &|_| {}).unwrap();
+        let no_flag = dir.path().join("no_cancel.flag");
+        extract_verified_7z(&archive_7z, &out_dir, &cancel, &no_flag, &|_| {}).unwrap();
         assert_eq!(
             std::fs::read(out_dir.join("bin").join("tool.exe")).unwrap(),
             b"fake-7z-exe"
@@ -1011,7 +1257,32 @@ mod tests {
         // Corrupt 7z archive must return InvalidArchive cleanly.
         let corrupt = dir.path().join("bad.7z");
         std::fs::write(&corrupt, b"not-a-7z-archive").unwrap();
-        let err = extract_verified_7z(&corrupt, &out_dir, &cancel, &|_| {});
+        let err = extract_verified_7z(&corrupt, &out_dir, &cancel, &no_flag, &|_| {});
         assert!(matches!(err, Err(EngineDownloadError::InvalidArchive(_))));
+    }
+
+    #[test]
+    fn active_external_downloads_prunes_dead_pids_and_writes_cancel_flag() {
+        let dir = tempfile::tempdir().unwrap();
+        let mgr = EngineManager::new(
+            dir.path().to_path_buf(),
+            "http://127.0.0.1:9/unused.json".into(),
+        );
+        let stale = ExternalDownloadState {
+            engine: EngineId::Ffmpeg,
+            pid: 999_999,
+            fraction: 0.42,
+        };
+        std::fs::write(
+            progress_state_file(dir.path(), "ffmpeg"),
+            serde_json::to_vec(&stale).unwrap(),
+        )
+        .unwrap();
+        let active = mgr.active_external_downloads();
+        assert!(active.is_empty());
+        assert!(!progress_state_file(dir.path(), "ffmpeg").exists());
+
+        mgr.request_external_cancel(EngineId::Ffmpeg).unwrap();
+        assert!(cancel_flag_file(dir.path(), "ffmpeg").exists());
     }
 }

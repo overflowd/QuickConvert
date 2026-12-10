@@ -1,5 +1,6 @@
 {
   "menu.convert_to": "Convert to",
+  "menu.requires_engine": "{fmt} ({engine} required)",
   "menu.settings": "Settings...",
   "menu.quit": "Quit",
   "settings.title": "QuickConvert",
@@ -67,6 +68,7 @@
   "settings.engines.not_installed": "Not installed",
   "settings.engines.download": "Download",
   "settings.engines.downloading": "Downloading...",
+  "settings.engines.downloading_external": "Downloading from context menu...",
   "settings.engines.remove": "Remove",
   "settings.engines.cancel": "Cancel",
   "settings.engines.desc.ffmpeg": "Required for audio & video conversions (MP4, MKV, MOV, WebM, AVI, GIF, MP3, WAV, FLAC, OGG, M4A, AAC, OPUS).",
@@ -90,5 +92,8 @@
   "progress.done_errors": "Completed with errors",
   "notify.done": "Conversion complete",
   "notify.failed": "Conversion failed",
-  "notify.downloading": "Downloading engine..."
+  "notify.downloading": "Downloading engine...",
+  "notify.downloading_engine": "Downloading {engine}...",
+  "dialog.download_engine.title": "QuickConvert",
+  "dialog.download_engine.body": "Converting this file requires downloading {engine} (~{size} MB, one-time setup).\n\nDownload now and continue?"
 }

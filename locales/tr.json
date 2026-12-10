@@ -1,5 +1,6 @@
 {
   "menu.convert_to": "Dönüştür",
+  "menu.requires_engine": "{fmt} ({engine} gerekir)",
   "menu.settings": "Ayarlar...",
   "menu.quit": "Çıkış",
   "settings.title": "QuickConvert",
@@ -67,6 +68,7 @@
   "settings.engines.not_installed": "Yüklü değil",
   "settings.engines.download": "İndir",
   "settings.engines.downloading": "İndiriliyor...",
+  "settings.engines.downloading_external": "Sağ tık menüsünden indiriliyor...",
   "settings.engines.remove": "Kaldır",
   "settings.engines.cancel": "İptal",
   "settings.engines.desc.ffmpeg": "Ses ve video dönüşümleri için gerekir (MP4, MKV, MOV, WebM, AVI, GIF, MP3, WAV, FLAC, OGG, M4A, AAC, OPUS).",
@@ -90,5 +92,8 @@
   "progress.done_errors": "Hatalarla tamamlandı",
   "notify.done": "Dönüştürme tamamlandı",
   "notify.failed": "Dönüştürme başarısız",
-  "notify.downloading": "Motor indiriliyor..."
+  "notify.downloading": "Motor indiriliyor...",
+  "notify.downloading_engine": "{engine} indiriliyor...",
+  "dialog.download_engine.title": "QuickConvert",
+  "dialog.download_engine.body": "Bu dosyayı dönüştürmek için {engine} (~{size} MB, tek seferlik) indirilmesi gerekiyor.\n\nŞimdi indirilip devam edilsin mi?"
 }
