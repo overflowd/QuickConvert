@@ -1665,4 +1665,28 @@ mod tests {
             "engines tab cards unexpectedly expanded vertically: frame5={content_h_5}, frame10={content_h_10}"
         );
     }
+
+    #[test]
+    fn all_referenced_ui_locale_keys_exist_in_en_and_tr() {
+        let en = LocaleCatalog::resolve(LanguageMode::English, None);
+        let tr = LocaleCatalog::resolve(LanguageMode::Turkish, None);
+        let sources = [
+            include_str!("ui_settings.rs"),
+            include_str!("ui_progress.rs"),
+        ];
+        for src in sources {
+            let mut rest = src;
+            while let Some(pos) = rest.find(".t(\"") {
+                rest = &rest[pos + 4..];
+                if let Some(end) = rest.find('"') {
+                    let key = &rest[..end];
+                    if key.contains('.') {
+                        assert_ne!(en.t(key), key, "missing EN locale key: {key}");
+                        assert_ne!(tr.t(key), key, "missing TR locale key: {key}");
+                    }
+                    rest = &rest[end + 1..];
+                }
+            }
+        }
+    }
 }
