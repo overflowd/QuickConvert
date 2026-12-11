@@ -800,7 +800,7 @@ impl SettingsApp {
             theme::section_header(
                 ui,
                 &self.catalog.t("settings.general.updates_heading"),
-                Some((&version_badge, false)),
+                None,
             );
             ui.add_space(2.0);
             ui.label(
@@ -977,11 +977,10 @@ impl SettingsApp {
         let mut modified = false;
 
         theme::sheet_card(ui, |ui| {
-            let count_text = format!("{} / {max_allowed}", current.len());
             theme::section_header(
                 ui,
                 &self.catalog.t("settings.menu.targets_heading"),
-                Some((&count_text, current.len() > max_allowed)),
+                None,
             );
             ui.add_space(2.0);
             ui.add(
@@ -1119,12 +1118,7 @@ impl SettingsApp {
 
     fn render_quality_tab(&mut self, ui: &mut egui::Ui) {
         theme::sheet_card(ui, |ui| {
-            let quality_meta = format!("{}%", self.config.quality.image_quality);
-            theme::section_header(
-                ui,
-                &self.catalog.t("settings.quality.image"),
-                Some((&quality_meta, false)),
-            );
+            theme::section_header(ui, &self.catalog.t("settings.quality.image"), None);
             ui.add_space(8.0);
             ui.add(
                 egui::Slider::new(&mut self.config.quality.image_quality, 1..=100).suffix("%"),

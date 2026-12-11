@@ -18,7 +18,7 @@
   "settings.general.theme.dark": "Koyu",
   "settings.general.visibility": "Dönüştürme Görünürlüğü",
   "settings.general.vis.silent": "Sessiz (Arka Plan + Windows Bildirimleri)",
-  "settings.general.vis.taskbar": "Görev Çubuğunda İlerleme Penceresi Göster",
+  "settings.general.vis.taskbar": "İlerleme Penceresi Göster",
   "settings.general.vis.tray": "Sistem Tepsisi İkonu",
   "settings.general.notify_short": "Kısa dönüştürmelerde bildirim göster (< 2 sn)",
   "settings.general.recycle_original": "Dönüştürme sonrası orijinal dosyayı Geri Dönüşüm Kutusuna taşı",

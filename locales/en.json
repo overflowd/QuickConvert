@@ -18,7 +18,7 @@
   "settings.general.theme.dark": "Dark",
   "settings.general.visibility": "Conversion Visibility",
   "settings.general.vis.silent": "Silent (Background + Windows Notifications)",
-  "settings.general.vis.taskbar": "Show Progress Window on Taskbar",
+  "settings.general.vis.taskbar": "Show Progress Window",
   "settings.general.vis.tray": "System Tray Icon",
   "settings.general.notify_short": "Show notification for short conversions (< 2s)",
   "settings.general.recycle_original": "Move original file to Recycle Bin after conversion",
