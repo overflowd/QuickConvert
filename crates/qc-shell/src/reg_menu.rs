@@ -26,7 +26,7 @@ pub const PRODUCTION_ROOT_SUBKEY: &str = r"Software\Classes\SystemFileAssociatio
 pub const PRODUCTION_AUMID_SUBKEY: &str = r"Software\Classes\AppUserModelId\QuickConvert.App";
 
 const APP_DISPLAY_NAME: &str = "QuickConvert";
-const APP_ICON_BG_COLOR: &str = "FF0D9488";
+const APP_ICON_BG_COLOR: &str = "FF2563EB";
 
 /// Embedded multi-size `.ico` (16/20/24/32/48/256px) extracted for Windows Explorer's
 /// context menu `Icon` value so Explorer never suffers from quoted `"exe",0` parsing bugs.

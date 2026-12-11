@@ -21,12 +21,13 @@ pub struct Palette {
     pub divider: Color32,
     pub text_primary: Color32,
     pub text_secondary: Color32,
+    pub primary_fill: Color32,
+    pub primary_hover: Color32,
+    pub on_primary: Color32,
     pub accent: Color32,
-    pub accent_hover: Color32,
     pub accent_text: Color32,
     pub accent_soft: Color32,
     pub accent_soft_border: Color32,
-    pub on_accent: Color32,
     pub warning: Color32,
     pub warning_bg: Color32,
     pub error: Color32,
@@ -34,61 +35,68 @@ pub struct Palette {
     pub error_border: Color32,
     pub dot_muted: Color32,
     pub progress_track: Color32,
+    pub progress_fill: Color32,
 }
 
 impl Palette {
-    /// Cool-sage tinted Light palette anchored on QuickConvert's teal brand icon.
+    /// Cool-slate Light palette: monochrome Graphite controls paired with whisper Steel Blue signals
+    /// to bridge QuickConvert's Cobalt Blue Windows shell icon without noisy blue buttons.
     pub const LIGHT: Self = Self {
-        shell_bg: Color32::from_rgb(242, 245, 244),           // #F2F5F4
-        header_bg: Color32::from_rgb(232, 239, 237),          // #E8EFED
+        shell_bg: Color32::from_rgb(244, 246, 249),           // #F4F6F9
+        header_bg: Color32::from_rgb(236, 240, 245),          // #ECF0F5
         card_bg: Color32::from_rgb(255, 255, 255),            // #FFFFFF
-        control_fill: Color32::from_rgb(247, 250, 249),       // #F7FAF9
-        control_hover: Color32::from_rgb(236, 243, 241),      // #ECF3F1
-        control_active: Color32::from_rgb(223, 235, 232),     // #DFEBE8
-        border: Color32::from_rgb(214, 225, 222),             // #D6E1DE
-        divider: Color32::from_rgb(232, 239, 237),            // #E8EFED
-        text_primary: Color32::from_rgb(24, 34, 32),          // #182220
-        text_secondary: Color32::from_rgb(75, 93, 89),        // #4B5D59
-        accent: Color32::from_rgb(15, 118, 110),              // #0F766E (5.47:1 with white)
-        accent_hover: Color32::from_rgb(11, 94, 87),          // #0B5E57 (7.4:1 with white)
-        accent_text: Color32::from_rgb(11, 107, 99),          // #0B6B63 (6.2:1 on white)
-        accent_soft: Color32::from_rgb(227, 245, 242),        // #E3F5F2
-        accent_soft_border: Color32::from_rgb(167, 221, 213), // #A7DDD5
-        on_accent: Color32::from_rgb(255, 255, 255),          // #FFFFFF
-        warning: Color32::from_rgb(180, 83, 9),               // #B45309
-        warning_bg: Color32::from_rgb(254, 243, 199),         // #FEF3C7
+        control_fill: Color32::from_rgb(248, 250, 252),       // #F8FAFC
+        control_hover: Color32::from_rgb(239, 243, 248),      // #EFF3F8
+        control_active: Color32::from_rgb(227, 233, 242),     // #E3E9F2
+        border: Color32::from_rgb(216, 224, 234),             // #D8E0EA
+        divider: Color32::from_rgb(233, 238, 245),            // #E9EEF5
+        text_primary: Color32::from_rgb(24, 28, 36),          // #181C24
+        text_secondary: Color32::from_rgb(81, 91, 110),       // #515B6E
+        primary_fill: Color32::from_rgb(32, 37, 46),          // #20252E (15.1:1 with white)
+        primary_hover: Color32::from_rgb(20, 24, 31),         // #14181F
+        on_primary: Color32::from_rgb(255, 255, 255),         // #FFFFFF
+        accent: Color32::from_rgb(59, 111, 212),              // #3B6FD4 (whisper Steel Blue)
+        accent_text: Color32::from_rgb(45, 90, 184),          // #2D5AB8 (6.3:1 on white)
+        accent_soft: Color32::from_rgb(235, 241, 252),        // #EBF1FC
+        accent_soft_border: Color32::from_rgb(194, 213, 245), // #C2D5F5
+        warning: Color32::from_rgb(161, 98, 7),               // #A16207
+        warning_bg: Color32::from_rgb(254, 249, 195),         // #FEF9C3
         error: Color32::from_rgb(185, 28, 28),                // #B91C1C
         error_bg: Color32::from_rgb(254, 242, 242),           // #FEF2F2
         error_border: Color32::from_rgb(248, 196, 196),       // #F8C4C4
-        dot_muted: Color32::from_rgb(130, 150, 145),          // #829691
-        progress_track: Color32::from_rgb(222, 231, 228),     // #DEE7E4
+        dot_muted: Color32::from_rgb(142, 154, 171),          // #8E9AAB
+        progress_track: Color32::from_rgb(226, 232, 241),     // #E2E8F1
+        progress_fill: Color32::from_rgb(147, 180, 232),      // #93B4E8 (8.1:1 with dark text)
     };
 
-    /// Deep slate-sage Dark palette preserving QuickConvert's calm teal identity.
+    /// Deep obsidian-slate Dark palette: crisp silver-white monochrome controls paired with soft
+    /// Steel Blue structural signals.
     pub const DARK: Self = Self {
-        shell_bg: Color32::from_rgb(19, 25, 24),             // #131918
-        header_bg: Color32::from_rgb(15, 20, 19),            // #0F1413
-        card_bg: Color32::from_rgb(27, 35, 33),              // #1B2321
-        control_fill: Color32::from_rgb(33, 43, 40),         // #212B28
-        control_hover: Color32::from_rgb(41, 53, 50),        // #293532
-        control_active: Color32::from_rgb(48, 63, 59),       // #303F3B
-        border: Color32::from_rgb(45, 57, 54),               // #2D3936
-        divider: Color32::from_rgb(37, 48, 45),              // #25302D
-        text_primary: Color32::from_rgb(237, 243, 241),      // #EDF3F1
-        text_secondary: Color32::from_rgb(157, 176, 171),    // #9DB0AB
-        accent: Color32::from_rgb(20, 184, 166),             // #14B8A6
-        accent_hover: Color32::from_rgb(45, 212, 191),       // #2DD4BF
-        accent_text: Color32::from_rgb(94, 234, 212),        // #5EEAD4
-        accent_soft: Color32::from_rgb(20, 51, 48),          // #143330
-        accent_soft_border: Color32::from_rgb(34, 92, 86),   // #225C56
-        on_accent: Color32::from_rgb(8, 28, 26),             // #081C1A
-        warning: Color32::from_rgb(251, 191, 36),            // #FBBF24
-        warning_bg: Color32::from_rgb(51, 37, 11),           // #33250B
-        error: Color32::from_rgb(248, 113, 113),             // #F87171
-        error_bg: Color32::from_rgb(56, 22, 22),             // #381616
-        error_border: Color32::from_rgb(116, 44, 44),        // #742C2C
-        dot_muted: Color32::from_rgb(110, 130, 125),         // #6E827D
-        progress_track: Color32::from_rgb(38, 49, 46),       // #26312E
+        shell_bg: Color32::from_rgb(19, 22, 27),              // #13161B
+        header_bg: Color32::from_rgb(14, 17, 21),             // #0E1115
+        card_bg: Color32::from_rgb(26, 30, 38),               // #1A1E26
+        control_fill: Color32::from_rgb(34, 40, 51),          // #222833
+        control_hover: Color32::from_rgb(42, 49, 63),         // #2A313F
+        control_active: Color32::from_rgb(51, 59, 75),        // #333B4B
+        border: Color32::from_rgb(44, 52, 66),                // #2C3442
+        divider: Color32::from_rgb(36, 43, 55),               // #242B37
+        text_primary: Color32::from_rgb(238, 241, 246),       // #EEF1F6
+        text_secondary: Color32::from_rgb(154, 165, 184),     // #9AA5B8
+        primary_fill: Color32::from_rgb(230, 234, 240),       // #E6EAF0 (14.8:1 with dark ink)
+        primary_hover: Color32::from_rgb(255, 255, 255),      // #FFFFFF
+        on_primary: Color32::from_rgb(17, 20, 25),            // #111419
+        accent: Color32::from_rgb(107, 155, 242),             // #6B9BF2 (whisper Steel Blue)
+        accent_text: Color32::from_rgb(138, 179, 248),        // #8AB3F8 (8.7:1 on dark card)
+        accent_soft: Color32::from_rgb(27, 37, 54),           // #1B2536
+        accent_soft_border: Color32::from_rgb(45, 65, 99),    // #2D4163
+        warning: Color32::from_rgb(251, 191, 36),             // #FBBF24
+        warning_bg: Color32::from_rgb(51, 37, 11),            // #33250B
+        error: Color32::from_rgb(248, 113, 113),              // #F87171
+        error_bg: Color32::from_rgb(56, 22, 22),              // #381616
+        error_border: Color32::from_rgb(116, 44, 44),         // #742C2C
+        dot_muted: Color32::from_rgb(110, 122, 143),          // #6E7A8F
+        progress_track: Color32::from_rgb(37, 44, 56),        // #252C38
+        progress_fill: Color32::from_rgb(53, 85, 140),        // #35558C (6.8:1 with light text)
     };
 
     pub fn for_dark_mode(dark_mode: bool) -> Self {
@@ -223,8 +231,8 @@ fn build_style(dark_mode: bool) -> egui::Style {
         color: Color32::from_black_alpha(if dark_mode { 90 } else { 24 }),
     };
 
-    visuals.selection.bg_fill = pal.accent;
-    visuals.selection.stroke = Stroke::new(1.5, pal.on_accent);
+    visuals.selection.bg_fill = pal.primary_fill;
+    visuals.selection.stroke = Stroke::new(1.5, pal.on_primary);
 
     // Noninteractive containers & labels
     visuals.widgets.noninteractive.bg_fill = pal.card_bg;
@@ -375,14 +383,14 @@ pub fn subtle_divider(ui: &mut egui::Ui) {
     ui.add_space(6.0);
 }
 
-/// Top navigation tab with subtle teal tint and crisp 2px bottom indicator when active.
+/// Top navigation tab with quiet wash and crisp 2px whisper Steel Blue bottom indicator when active.
 pub fn nav_tab(ui: &mut egui::Ui, selected: bool, label: &str) -> egui::Response {
     let pal = palette(ui);
     let text = if selected {
         egui::RichText::new(label)
             .size(13.0)
             .strong()
-            .color(pal.accent_text)
+            .color(pal.text_primary)
     } else {
         egui::RichText::new(label)
             .size(13.0)
@@ -422,7 +430,7 @@ pub fn nav_tab(ui: &mut egui::Ui, selected: bool, label: &str) -> egui::Response
     resp
 }
 
-/// Segmented option button — highlighted in QuickConvert teal when selected.
+/// Segmented option button — highlighted in high-contrast monochrome Graphite when selected.
 pub fn segmented_choice<T: PartialEq + Copy>(
     ui: &mut egui::Ui,
     current: &mut T,
@@ -435,7 +443,7 @@ pub fn segmented_choice<T: PartialEq + Copy>(
         egui::RichText::new(label)
             .size(12.5)
             .strong()
-            .color(pal.on_accent)
+            .color(pal.on_primary)
     } else {
         egui::RichText::new(label)
             .size(12.5)
@@ -443,12 +451,12 @@ pub fn segmented_choice<T: PartialEq + Copy>(
     };
 
     let fill = if selected {
-        pal.accent
+        pal.primary_fill
     } else {
         pal.control_fill
     };
     let stroke = if selected {
-        Stroke::new(1.0, pal.accent)
+        Stroke::new(1.0, pal.primary_fill)
     } else {
         Stroke::new(1.0, pal.border)
     };
@@ -468,23 +476,23 @@ pub fn segmented_choice<T: PartialEq + Copy>(
     }
 }
 
-/// Primary CTA button filled in QuickConvert teal (`Save & Apply`, `Update Now`, `Open Folder`).
+/// Primary CTA button filled in high-contrast Graphite (`Save & Apply`, `Update Now`, `Open Folder`).
 pub fn primary_button(ui: &mut egui::Ui, label: &str) -> egui::Response {
     let pal = palette(ui);
     let text = egui::RichText::new(label)
         .size(13.0)
         .strong()
-        .color(pal.on_accent);
+        .color(pal.on_primary);
     ui.add(
         egui::Button::new(text)
-            .fill(pal.accent)
-            .stroke(Stroke::new(1.0, pal.accent_hover))
+            .fill(pal.primary_fill)
+            .stroke(Stroke::new(1.0, pal.primary_hover))
             .corner_radius(CornerRadius::same(6))
             .min_size(Vec2::new(0.0, 28.0)),
     )
 }
 
-/// Subtle teal pill button for header notifications (e.g. `Update: v0.2.3`).
+/// Subtle neutral pill button for header notifications (e.g. `Update: v0.3.1`).
 pub fn accent_pill_button(ui: &mut egui::Ui, label: &str) -> egui::Response {
     let pal = palette(ui);
     let text = egui::RichText::new(label)
@@ -500,7 +508,7 @@ pub fn accent_pill_button(ui: &mut egui::Ui, label: &str) -> egui::Response {
     )
 }
 
-/// Geometric state dot kinds (solid teal = ready, hollow ring = missing, amber ring = busy, red = error).
+/// Geometric state dot kinds (solid monochrome = ready, hollow ring = missing, amber ring = busy, red = error).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StatusDotKind {
     Ready,
@@ -532,7 +540,7 @@ pub fn status_dot(ui: &mut egui::Ui, kind: StatusDotKind) {
     }
 }
 
-/// Styled teal progress bar aligned to the Nordic Utility Sheet track & radius.
+/// Styled monochrome progress bar aligned to the Nordic Utility Sheet track & radius.
 pub fn progress_bar(
     ui: &mut egui::Ui,
     fraction: f32,
@@ -542,7 +550,7 @@ pub fn progress_bar(
 ) {
     let pal = palette(ui);
     let mut bar = egui::ProgressBar::new(fraction)
-        .fill(pal.accent)
+        .fill(pal.progress_fill)
         .corner_radius(CornerRadius::same(5));
     if let Some(w) = desired_width {
         bar = bar.desired_width(w);

@@ -1,27 +1,27 @@
 {
   "schemaVersion": 2,
-  "generatedAt": "2026-12-11T17:42:00+03:00",
+  "generatedAt": "2026-12-11T18:34:00+03:00",
   "title": "Design System: QuickConvert",
   "extensions": {
     "colorMeta": {
-      "teal-accent": {
+      "primary-graphite-light": {
         "role": "primary",
-        "displayName": "QuickConvert Teal",
-        "canonical": "#0F766E",
-        "tonalRamp": ["#062B28", "#0A4641", "#0D655E", "#0D9488", "#14B8A6", "#5EEAD4", "#A7DDD5", "#E3F5F2"]
+        "displayName": "Cool Graphite Control",
+        "canonical": "#20252E",
+        "tonalRamp": ["#0E1115", "#14181F", "#20252E", "#333B4B", "#515B6E", "#9AA5B8", "#E6EAF0", "#F4F6F9"]
       },
-      "shell-sage-light": {
-        "role": "neutral",
-        "displayName": "Cool-Sage Shell",
-        "canonical": "#F2F5F4",
-        "tonalRamp": ["#131918", "#1B2321", "#2D3936", "#4B5D59", "#829691", "#D6E1DE", "#E8EFED", "#F2F5F4"]
+      "signal-steel-light": {
+        "role": "secondary",
+        "displayName": "Whisper Steel Blue",
+        "canonical": "#3B6FD4",
+        "tonalRamp": ["#1B2536", "#2D4163", "#2D5AB8", "#3B6FD4", "#6B9BF2", "#8AB3F8", "#C2D5F5", "#EBF1FC"]
       }
     },
     "typographyMeta": {
       "heading": { "displayName": "Section Heading", "purpose": "Card and section titles inside Settings and Progress." },
       "body": { "displayName": "UI Body", "purpose": "Labels, radio/checkbox copy, buttons, and tabs." },
       "label": { "displayName": "Hint & Meta", "purpose": "Secondary explanatory hints and engine license/size lines." },
-      "mono": { "displayName": "Tabular Readout", "purpose": "Right-aligned counters (12 / 14, 90%, v0.2.2)." }
+      "mono": { "displayName": "Tabular Readout", "purpose": "Right-aligned counters (12 / 14, 90%)." }
     },
     "shadows": [
       { "name": "popup-soft", "value": "0 4px 12px rgba(0,0,0,0.09)", "purpose": "Transient ComboBox dropdowns only; windows and cards stay flat." }
@@ -40,60 +40,56 @@
       "name": "Primary Button",
       "kind": "button",
       "refersTo": "button-primary",
-      "description": "Teal primary commit action for Save & Apply, Update Now, and Open Folder.",
+      "description": "Monochrome Cool Graphite commit button avoiding Bootstrap blue chrome.",
       "html": "<button class=\"ds-btn-primary\">Save &amp; Apply</button>",
-      "css": ".ds-btn-primary { background: #0F766E; color: #FFFFFF; border: 1px solid #0B5E57; border-radius: 6px; padding: 5px 12px; height: 28px; font: 600 13px 'Segoe UI', system-ui, sans-serif; cursor: pointer; } .ds-btn-primary:hover { background: #0B5E57; }"
+      "css": ".ds-btn-primary { background: #20252E; color: #FFFFFF; border: 1px solid #14181F; border-radius: 6px; padding: 5px 12px; height: 28px; font: 600 13px 'Segoe UI', system-ui, sans-serif; cursor: pointer; } .ds-btn-primary:hover { background: #14181F; }"
     },
     {
-      "name": "Nordic Sheet Card",
+      "name": "Cool-Slate Sheet Card",
       "kind": "card",
       "refersTo": "sheet-card",
-      "description": "Flat elevated section sheet separated by tonal shell contrast and a 1px hairline border.",
+      "description": "Flat elevated section sheet on cool-slate ground with 1px hairline border.",
       "html": "<div class=\"ds-sheet\"><h3>Appearance</h3><p>System, Light, or Dark mode.</p></div>",
-      "css": ".ds-sheet { background: #FFFFFF; border: 1px solid #D6E1DE; border-radius: 8px; padding: 12px 14px; font-family: 'Segoe UI', system-ui, sans-serif; color: #182220; } .ds-sheet h3 { font-size: 15px; font-weight: 600; margin: 0 0 4px; } .ds-sheet p { font-size: 11.5px; color: #4B5D59; margin: 0; }"
+      "css": ".ds-sheet { background: #FFFFFF; border: 1px solid #D8E0EA; border-radius: 8px; padding: 12px 14px; font-family: 'Segoe UI', system-ui, sans-serif; color: #181C24; } .ds-sheet h3 { font-size: 15px; font-weight: 600; margin: 0 0 4px; } .ds-sheet p { font-size: 11.5px; color: #515B6E; margin: 0; }"
     },
     {
       "name": "Active Nav Tab",
       "kind": "nav",
       "refersTo": "nav-tab-active",
-      "description": "Top header tab with soft teal wash and 2px bottom indicator bar.",
+      "description": "Top header tab with soft slate-blue wash, dark ink text, and 2px Whisper Steel Blue indicator.",
       "html": "<button class=\"ds-nav-tab\">General</button>",
-      "css": ".ds-nav-tab { background: #E3F5F2; color: #0B6B63; border: none; border-bottom: 2px solid #0F766E; border-radius: 6px 6px 0 0; padding: 6px 12px; height: 30px; font: 600 13px 'Segoe UI', system-ui, sans-serif; }"
+      "css": ".ds-nav-tab { background: #EBF1FC; color: #181C24; border: none; border-bottom: 2px solid #3B6FD4; border-radius: 6px 6px 0 0; padding: 6px 12px; height: 30px; font: 600 13px 'Segoe UI', system-ui, sans-serif; }"
     },
     {
       "name": "Geometric Status Dot",
       "kind": "custom",
-      "description": "8px geometric state indicator: solid teal for Ready, hollow ring for Not installed, amber ring for Downloading.",
+      "description": "8px geometric state indicator: solid Whisper Steel Blue for Ready, hollow ring for Not installed, amber ring for Downloading.",
       "html": "<span class=\"ds-status\"><span class=\"ds-dot-ready\"></span>Installed</span>",
-      "css": ".ds-status { display: inline-flex; align-items: center; gap: 6px; font: 400 12px 'Segoe UI', system-ui, sans-serif; color: #0B6B63; } .ds-dot-ready { width: 8px; height: 8px; border-radius: 50%; background: #0F766E; display: inline-block; }"
+      "css": ".ds-status { display: inline-flex; align-items: center; gap: 6px; font: 400 12px 'Segoe UI', system-ui, sans-serif; color: #2D5AB8; } .ds-dot-ready { width: 8px; height: 8px; border-radius: 50%; background: #3B6FD4; display: inline-block; }"
     }
   ],
   "narrative": {
-    "northStar": "The Nordic Utility Sheet",
-    "overview": "QuickConvert's GUI surfaces (Settings and Taskbar Progress) follow a restrained, high-clarity utility aesthetic designed for occasional everyday Windows users. Rather than looking like a raw developer debug panel or a loud neon power-tool, the interface rests on a cool-sage tinted shell that lets flat elevated section sheets breathe cleanly without nested boxes or visual noise.",
+    "northStar": "Monochrome Chrome, Whisper-Blue Signal",
+    "overview": "QuickConvert pairs a native Cobalt Blue Windows shell icon with calm cool-graphite monochrome controls and muted Whisper Steel Blue structural signals.",
     "keyCharacteristics": [
-      "Dual Light and Dark themes (System, Light, Dark) tuned to >=4.5:1 text contrast on every surface.",
-      "Cool-sage tinted canvas separating crisp flat 1px-bordered section sheets — zero nested cards.",
-      "Native Windows Segoe UI typography at locked integer steps paired with Consolas for tabular counters.",
-      "Geometric state dots (solid teal = Ready, hollow ring = Not installed, amber ring = Active download, solid red = Error)."
+      "Native Cobalt Blue shell/window/tray icon paired with zero-Bootstrap monochrome buttons and toggles.",
+      "Cool-slate tinted canvas separating crisp flat 1px-bordered section sheets — zero nested cards.",
+      "Whisper Steel Blue restricted to thin signals (2px active tab indicator, 8px Ready dots, hover hairlines, links, progress fill).",
+      "Native Windows Segoe UI typography at locked integer steps paired with Consolas tabular counters."
     ],
     "rules": [
-      { "name": "The One-Accent Utility Rule", "body": "QuickConvert teal appears exclusively on active selection, primary commits, progress fill, and Ready state dots — never as decorative backgrounds or inactive chrome.", "section": "colors" },
-      { "name": "The Tinted-Neutral Rule", "body": "Every neutral surface and muted label carries a subtle sage undertone matching the brand icon rather than sterile pure gray.", "section": "colors" },
-      { "name": "The No-Eyebrow Rule", "body": "Section headings stand on their own weight — never place uppercase kicker labels or decorative numbering above headings.", "section": "typography" },
-      { "name": "The Zero-Nesting Rule", "body": "Never place a bordered card inside another card. Separate related groups inside a single sheet with a 1px subtle_divider instead.", "section": "elevation" }
+      { "name": "The No-Blue-Buttons Rule", "body": "Never paint primary buttons, segmented toggles, or checkboxes in solid saturated blue; keep filled controls monochrome graphite/silver and let Whisper Steel Blue speak only through thin lines, dots, links, and progress bars.", "section": "colors" },
+      { "name": "The Zero-Nesting Rule", "body": "Never place a bordered card inside another card. Separate related groups inside a single sheet with a 1px subtle_divider.", "section": "elevation" }
     ],
     "dos": [
-      "Do read active colors via theme::palette(ui) so every widget adapts automatically across System, Light, and Dark modes.",
-      "Do use theme::primary_button for at most one primary commit action per viewport (Save & Apply in Settings, Open Folder when Progress completes).",
-      "Do keep tabular numbers (12 / 14, 90%, v0.2.2) right-aligned in section_header metadata using Consolas monospace.",
-      "Do preserve 1px borders and expansion = 0.0 on hover so desktop controls never jitter."
+      "Do keep primary_fill / on_primary monochrome and accent Whisper Steel Blue separated in theme::Palette.",
+      "Do read active colors via theme::palette(ui) across System, Light, and Dark modes.",
+      "Do use pal.progress_fill for ProgressBar fill so percentage readouts stay legible in both modes."
     ],
     "donts": [
+      "Don't fill buttons or segmented controls with saturated web blue.",
       "Don't nest sheet_card or compact_card containers inside each other.",
-      "Don't add thick colored left borders (>1px), glowing shadows, or gradient fills to utility cards.",
-      "Don't use Unicode emojis as status icons inside the desktop GUI; use theme::status_dot instead.",
-      "Don't hardcode Light-only or Dark-only Color32 literals in ui_settings.rs or ui_progress.rs — add tokens to theme::Palette."
+      "Don't use Unicode emojis as status icons inside the desktop GUI; use theme::status_dot."
     ]
   }
 }

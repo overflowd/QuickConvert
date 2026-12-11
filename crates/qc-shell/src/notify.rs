@@ -617,7 +617,7 @@ fn tray_menu_labels(catalog: &LocaleCatalog) -> (String, String) {
     (settings_label, quit_label)
 }
 
-/// Generates a crisp 16x16 RGBA QuickConvert tray icon (teal rounded badge with white arrow).
+/// Generates a crisp 16x16 RGBA QuickConvert tray icon (cobalt blue rounded badge with white arrow).
 fn embedded_tray_icon_rgba() -> (Vec<u8>, u32, u32) {
     const SIZE: u32 = 16;
     let mut rgba = Vec::with_capacity((SIZE * SIZE * 4) as usize);
@@ -639,7 +639,7 @@ fn embedded_tray_icon_rgba() -> (Vec<u8>, u32, u32) {
             if is_arrow_shaft || is_arrow_head {
                 rgba.extend_from_slice(&[255, 255, 255, 255]);
             } else {
-                rgba.extend_from_slice(&[15, 118, 110, 255]);
+                rgba.extend_from_slice(&[37, 99, 235, 255]);
             }
         }
     }

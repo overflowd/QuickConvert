@@ -37,7 +37,7 @@ Native Rust (~14 MB), zero-admin per-user `HKCU` Registry shell integration with
 ## Brand Commitments
 
 - **Product name:** QuickConvert.
-- **Icon & brand anchor:** `assets/icon.png` and embedded `crates/qc-app/assets/quickconvert.ico` — a rounded teal square (`#0D9488` / `#0F9D8A` family) with bold white opposing horizontal swap arrows. Preserve this icon and brand anchor.
+- **Icon & brand anchor:** `assets/icon.png` and embedded `crates/qc-app/assets/quickconvert.ico` — a rounded Cobalt Blue square (`#3B82F6` → `#1D4ED8`, `#2563EB` core) with bold white opposing horizontal swap arrows so it feels native in Windows File Explorer. Preserve this icon and brand anchor.
 
 ## Evidence on Hand
 

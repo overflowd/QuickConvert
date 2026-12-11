@@ -113,7 +113,7 @@ fn register_writes_cascading_menu_quotes_unicode_exe_and_enforces_16_item_cap() 
         Path::new(&icon_uri).is_file(),
         "extracted PNG icon must exist on disk: {icon_uri}"
     );
-    assert_eq!(icon_bg, "FF0D9488");
+    assert_eq!(icon_bg, "FF2563EB");
 
     // Verify .jpg\shell\QuickConvert metadata and quoting.
     let jpg_verb_path = format!(r"{}\.jpg\shell\{VERB_NAME}", root.subkey);
