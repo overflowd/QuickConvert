@@ -25,9 +25,9 @@ pub use office_com::{
 };
 pub use registry::{engine_short_name, EngineRouter, RouterEvent};
 pub use updater::{
-    check_for_update, download_and_apply_update, is_installed_build, is_newer_version,
-    parse_semver, ReleaseUpdate, UpdateCheckResult, UpdateError, UpdateLaunchKind,
-    DEFAULT_RELEASES_API_URL,
+    check_for_update, cleanup_stale_update_backup, download_and_apply_update, is_installed_build,
+    is_newer_version, parse_semver, ReleaseUpdate, UpdateCheckResult, UpdateError,
+    UpdateLaunchKind, DEFAULT_RELEASES_API_URL,
 };
 
 pub fn crate_name() -> &'static str {

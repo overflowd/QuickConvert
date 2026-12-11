@@ -36,9 +36,44 @@ fn main() {
 }
 
 fn try_compile_with_windres(ico_path: &Path, out_dir: &Path, obj_path: &Path, is_64bit: bool) -> bool {
+    let pkg_version = env::var("CARGO_PKG_VERSION").unwrap_or_else(|_| "0.0.0".to_string());
+    let (major, minor, patch) = parse_version_triple(&pkg_version);
+
     let rc_path = out_dir.join("quickconvert.rc");
     let escaped_ico = ico_path.to_string_lossy().replace('\\', "/");
-    let rc_contents = format!("1 ICON \"{escaped_ico}\"\n");
+    let rc_contents = format!(
+        r#"1 ICON "{escaped_ico}"
+
+1 VERSIONINFO
+FILEVERSION {major},{minor},{patch},0
+PRODUCTVERSION {major},{minor},{patch},0
+FILEFLAGSMASK 0x3fL
+FILEFLAGS 0x0L
+FILEOS 0x40004L
+FILETYPE 0x1L
+FILESUBTYPE 0x0L
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "040904B0"
+        BEGIN
+            VALUE "CompanyName", "QuickConvert Contributors\0"
+            VALUE "FileDescription", "QuickConvert - Right-Click File Converter\0"
+            VALUE "FileVersion", "{pkg_version}\0"
+            VALUE "InternalName", "quickconvert\0"
+            VALUE "LegalCopyright", "Copyright (c) QuickConvert Contributors (MIT License)\0"
+            VALUE "OriginalFilename", "quickconvert.exe\0"
+            VALUE "ProductName", "QuickConvert\0"
+            VALUE "ProductVersion", "{pkg_version}\0"
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x0409, 1200
+    END
+END
+"#
+    );
     if fs::write(&rc_path, rc_contents).is_err() {
         return false;
     }
@@ -66,6 +101,15 @@ fn try_compile_with_windres(ico_path: &Path, out_dir: &Path, obj_path: &Path, is
         }
     }
     false
+}
+
+fn parse_version_triple(version: &str) -> (u16, u16, u16) {
+    let core = version.split(['-', '+']).next().unwrap_or(version);
+    let mut parts = core.split('.');
+    let major = parts.next().and_then(|p| p.parse().ok()).unwrap_or(0);
+    let minor = parts.next().and_then(|p| p.parse().ok()).unwrap_or(0);
+    let patch = parts.next().and_then(|p| p.parse().ok()).unwrap_or(0);
+    (major, minor, patch)
 }
 
 /// Builds a standalone Win32 COFF `.o` object containing a `.rsrc` section with

@@ -31,6 +31,10 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 const PROGRESS_TOAST_INTERVAL_MS: u64 = 200;
 
 fn main() -> ExitCode {
+    if let Ok(exe) = std::env::current_exe() {
+        qc_engines::cleanup_stale_update_backup(&exe);
+    }
+
     let command = match parse_args(std::env::args()) {
         Ok(cmd) => cmd,
         Err(_) => return ExitCode::FAILURE,

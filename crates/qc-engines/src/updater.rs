@@ -3,8 +3,10 @@
 use crate::cli_engines::CREATE_NO_WINDOW;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
+use std::ffi::OsString;
 use std::fs::{File, OpenOptions};
 use std::io::{self, BufWriter, Read, Write};
+use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -14,7 +16,7 @@ use zip::ZipArchive;
 
 /// Default GitHub Releases API endpoint for QuickConvert.
 pub const DEFAULT_RELEASES_API_URL: &str =
-    "https://api.github.com/repos/overflowd/QuickConvert/releases";
+    "https://api.github.com/repos/overflowd/QuickConvert/releases?per_page=100";
 
 const CHECK_TIMEOUT: Duration = Duration::from_secs(6);
 const DOWNLOAD_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -25,28 +27,20 @@ const MAX_UPDATE_BYTES: u64 = 128 * 1024 * 1024;
 
 static UPDATE_SEQ: AtomicU64 = AtomicU64::new(0);
 
-const PORTABLE_SWAP_SCRIPT: &str = r#"
-$ErrorActionPreference = 'Stop'
-$targetPid = [int]$env:QC_PID
-$oldExe = $env:QC_OLD_EXE
-$newExe = $env:QC_NEW_EXE
-for ($i = 0; $i -lt 120; $i++) {
-    if (-not (Get-Process -Id $targetPid -ErrorAction SilentlyContinue)) { break }
-    Start-Sleep -Milliseconds 250
+/// Returns the side-by-side backup path used during in-place portable self-updates
+/// (e.g. `quickconvert.exe` -> `quickconvert.exe.old`).
+fn backup_exe_path(current_exe: &Path) -> PathBuf {
+    let mut name = current_exe.as_os_str().to_os_string();
+    name.push(".old");
+    PathBuf::from(name)
 }
-for ($i = 0; $i -lt 20; $i++) {
-    try {
-        Move-Item -LiteralPath $newExe -Destination $oldExe -Force
-        break
-    } catch {
-        Start-Sleep -Milliseconds 250
-    }
+
+/// Removes a leftover `.old` executable left behind by a previous portable self-update.
+/// Safe to call on every startup; ignores missing or still-locked files.
+pub fn cleanup_stale_update_backup(current_exe: &Path) {
+    let backup = backup_exe_path(current_exe);
+    let _ = std::fs::remove_file(backup);
 }
-if (Test-Path -LiteralPath $oldExe) {
-    Start-Process -FilePath $oldExe -ArgumentList @('register') -WindowStyle Hidden -Wait
-    Start-Process -FilePath $oldExe -ArgumentList @('settings')
-}
-"#;
 
 /// Metadata for a newer QuickConvert release found on GitHub.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -209,6 +203,10 @@ pub fn check_for_update(
             }
         }
 
+        if installer_url.is_none() && portable_url.is_none() {
+            continue;
+        }
+
         let version = format!("{}.{}.{}", ver_tuple.0, ver_tuple.1, ver_tuple.2);
         best = Some((
             ver_tuple,
@@ -274,7 +272,7 @@ pub fn download_and_apply_update(
                 std::process::id()
             ));
             download_verified_file(url, &dest, expected.as_deref(), cancel, on_progress)?;
-            launch_installer(&dest)?;
+            launch_installer(&dest, current_exe)?;
             return Ok(UpdateLaunchKind::InstallerStarted);
         }
     }
@@ -293,8 +291,9 @@ pub fn download_and_apply_update(
             .parent()
             .ok_or_else(|| UpdateError::LaunchFailed("cannot resolve executable directory".into()))?;
         let staged_exe = exe_dir.join(format!(".quickconvert-update-{}.exe", std::process::id()));
+        let mut staged_guard = TempFileCleanup::new(staged_exe.clone());
         extract_portable_exe(&zip_tmp, &staged_exe)?;
-        launch_portable_swap_helper(current_exe, &staged_exe)?;
+        apply_portable_swap(current_exe, &staged_exe, &mut staged_guard)?;
         return Ok(UpdateLaunchKind::PortableHelperStarted);
     }
 
@@ -307,7 +306,7 @@ pub fn download_and_apply_update(
             std::process::id()
         ));
         download_verified_file(url, &dest, expected.as_deref(), cancel, on_progress)?;
-        launch_installer(&dest)?;
+        launch_installer(&dest, current_exe)?;
         return Ok(UpdateLaunchKind::InstallerStarted);
     }
 
@@ -491,9 +490,62 @@ fn extract_portable_exe(zip_path: &Path, dest_exe: &Path) -> Result<(), UpdateEr
     ))
 }
 
-fn launch_installer(installer_path: &Path) -> Result<(), UpdateError> {
+fn normalize_installer_dir(dir: &Path) -> OsString {
+    let abs = std::path::absolute(dir).unwrap_or_else(|_| dir.to_path_buf());
+    let mut wide: Vec<u16> = abs.as_os_str().encode_wide().collect();
+
+    const VERBATIM_UNC: [u16; 8] = [
+        b'\\' as u16,
+        b'\\' as u16,
+        b'?' as u16,
+        b'\\' as u16,
+        b'U' as u16,
+        b'N' as u16,
+        b'C' as u16,
+        b'\\' as u16,
+    ];
+    const VERBATIM: [u16; 4] = [b'\\' as u16, b'\\' as u16, b'?' as u16, b'\\' as u16];
+
+    if wide.len() >= VERBATIM_UNC.len()
+        && wide[..VERBATIM_UNC.len()]
+            .iter()
+            .zip(VERBATIM_UNC.iter())
+            .all(|(a, b)| u8::try_from(*a).is_ok_and(|c| c.to_ascii_uppercase() as u16 == *b))
+    {
+        let mut unc = vec![b'\\' as u16, b'\\' as u16];
+        unc.extend_from_slice(&wide[VERBATIM_UNC.len()..]);
+        wide = unc;
+    } else if wide.starts_with(&VERBATIM) {
+        wide.drain(..VERBATIM.len());
+    }
+
+    while wide.len() > 3 && matches!(wide.last(), Some(c) if *c == b'\\' as u16 || *c == b'/' as u16)
+    {
+        wide.pop();
+    }
+
+    OsString::from_wide(&wide)
+}
+
+fn installer_args(current_exe: &Path) -> Result<Vec<OsString>, UpdateError> {
+    let install_dir = current_exe
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .ok_or_else(|| UpdateError::LaunchFailed("cannot resolve executable directory".into()))?;
+    let mut dir_arg = OsString::from("/DIR=");
+    dir_arg.push(normalize_installer_dir(install_dir));
+    Ok(vec![
+        OsString::from("/SILENT"),
+        OsString::from("/CLOSEAPPLICATIONS"),
+        OsString::from("/RESTARTAPPLICATIONS"),
+        dir_arg,
+    ])
+}
+
+fn launch_installer(installer_path: &Path, current_exe: &Path) -> Result<(), UpdateError> {
+    let args = installer_args(current_exe)?;
     Command::new(installer_path)
-        .args(["/SILENT", "/CLOSEAPPLICATIONS", "/RESTARTAPPLICATIONS"])
+        .args(&args)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -502,36 +554,43 @@ fn launch_installer(installer_path: &Path) -> Result<(), UpdateError> {
     Ok(())
 }
 
-fn resolve_powershell_path() -> PathBuf {
-    let root = std::env::var_os("SystemRoot")
-        .or_else(|| std::env::var_os("WINDIR"))
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
-    root.join("System32")
-        .join("WindowsPowerShell")
-        .join("v1.0")
-        .join("powershell.exe")
+fn replace_portable_exe_in_place(
+    current_exe: &Path,
+    staged_exe: &Path,
+) -> Result<PathBuf, UpdateError> {
+    let backup = backup_exe_path(current_exe);
+    match std::fs::remove_file(&backup) {
+        Ok(()) => {}
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+        Err(err) => return Err(UpdateError::Io(err)),
+    }
+
+    std::fs::rename(current_exe, &backup)?;
+    if let Err(err) = std::fs::rename(staged_exe, current_exe) {
+        let _ = std::fs::rename(&backup, current_exe);
+        return Err(UpdateError::Io(err));
+    }
+    Ok(backup)
 }
 
-fn launch_portable_swap_helper(current_exe: &Path, staged_exe: &Path) -> Result<(), UpdateError> {
-    let abs_old = std::path::absolute(current_exe)?;
-    let abs_new = std::path::absolute(staged_exe)?;
-    let ps = resolve_powershell_path();
+fn apply_portable_swap(
+    current_exe: &Path,
+    staged_exe: &Path,
+    staged_guard: &mut TempFileCleanup,
+) -> Result<(), UpdateError> {
+    let _backup = replace_portable_exe_in_place(current_exe, staged_exe)?;
+    staged_guard.disarm();
 
-    Command::new(ps)
-        .args([
-            "-NoProfile",
-            "-NonInteractive",
-            "-WindowStyle",
-            "Hidden",
-            "-Command",
-            PORTABLE_SWAP_SCRIPT,
-        ])
-        .env("QC_PID", std::process::id().to_string())
-        .env("QC_OLD_EXE", &abs_old)
-        .env("QC_NEW_EXE", &abs_new)
+    let _ = Command::new(current_exe)
+        .arg("register")
         .creation_flags(CREATE_NO_WINDOW)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+
+    Command::new(current_exe)
+        .arg("settings")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -641,6 +700,91 @@ mod tests {
     }
 
     #[test]
+    fn check_for_update_jumps_directly_to_latest_across_multiple_versions() {
+        assert!(DEFAULT_RELEASES_API_URL.contains("per_page=100"));
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        // Intentionally ascending/shuffled order + an assetless higher tag (v0.4.0).
+        let body = r#"[
+            {"tag_name":"v0.2.1","html_url":"https://github.com/overflowd/QuickConvert/releases/tag/v0.2.1","draft":false,"prerelease":false,"assets":[
+                {"name":"QuickConvert-Setup-0.2.1-x64.exe","browser_download_url":"https://github.com/overflowd/QuickConvert/releases/download/v0.2.1/QuickConvert-Setup-0.2.1-x64.exe"}
+            ]},
+            {"tag_name":"v0.4.0","html_url":"https://github.com/overflowd/QuickConvert/releases/tag/v0.4.0","draft":false,"prerelease":false,"assets":[]},
+            {"tag_name":"v0.2.2","html_url":"https://github.com/overflowd/QuickConvert/releases/tag/v0.2.2","draft":false,"prerelease":false,"assets":[
+                {"name":"QuickConvert-Setup-0.2.2-x64.exe","browser_download_url":"https://github.com/overflowd/QuickConvert/releases/download/v0.2.2/QuickConvert-Setup-0.2.2-x64.exe"}
+            ]},
+            {"tag_name":"v0.3.1","html_url":"https://github.com/overflowd/QuickConvert/releases/tag/v0.3.1","draft":false,"prerelease":false,"assets":[
+                {"name":"QuickConvert-Setup-0.3.1-x64.exe","browser_download_url":"https://github.com/overflowd/QuickConvert/releases/download/v0.3.1/QuickConvert-Setup-0.3.1-x64.exe"},
+                {"name":"QuickConvert-0.3.1-win64-portable.zip","browser_download_url":"https://github.com/overflowd/QuickConvert/releases/download/v0.3.1/QuickConvert-0.3.1-win64-portable.zip"}
+            ]},
+            {"tag_name":"v0.3.0","html_url":"https://github.com/overflowd/QuickConvert/releases/tag/v0.3.0","draft":false,"prerelease":false,"assets":[
+                {"name":"QuickConvert-Setup-0.3.0-x64.exe","browser_download_url":"https://github.com/overflowd/QuickConvert/releases/download/v0.3.0/QuickConvert-Setup-0.3.0-x64.exe"}
+            ]},
+            {"tag_name":"v0.2.0","html_url":"https://github.com/overflowd/QuickConvert/releases/tag/v0.2.0","draft":false,"prerelease":false,"assets":[]}
+        ]"#;
+
+        let handle = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut line = String::new();
+            while reader.read_line(&mut line).unwrap() > 0 {
+                if line == "\r\n" || line == "\n" {
+                    break;
+                }
+                line.clear();
+            }
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            stream.write_all(resp.as_bytes()).unwrap();
+        });
+
+        let url = format!("http://{addr}/releases");
+        let avail = check_for_update("0.2.0", &url).unwrap();
+        match avail {
+            UpdateCheckResult::Available(u) => {
+                assert_eq!(u.version, "0.3.1");
+                assert_eq!(u.tag, "v0.3.1");
+            }
+            other => panic!("expected v0.3.1 Available, got {other:?}"),
+        }
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn installer_args_include_normalized_target_dir_for_custom_and_moved_folders() {
+        let custom = Path::new(r"D:\Yeni Klasör\Quick Convert\quickconvert.exe");
+        let args = installer_args(custom).unwrap();
+        assert_eq!(
+            args,
+            vec![
+                OsString::from("/SILENT"),
+                OsString::from("/CLOSEAPPLICATIONS"),
+                OsString::from("/RESTARTAPPLICATIONS"),
+                OsString::from(r"/DIR=D:\Yeni Klasör\Quick Convert"),
+            ]
+        );
+
+        let verbatim = Path::new(r"\\?\C:\Tools\QuickConvert\quickconvert.exe");
+        let args_verbatim = installer_args(verbatim).unwrap();
+        assert_eq!(
+            args_verbatim.last().unwrap(),
+            &OsString::from(r"/DIR=C:\Tools\QuickConvert")
+        );
+
+        let drive_root = Path::new(r"D:\quickconvert.exe");
+        let args_root = installer_args(drive_root).unwrap();
+        assert_eq!(
+            args_root.last().unwrap(),
+            &OsString::from(r"/DIR=D:\")
+        );
+    }
+
+    #[test]
     fn download_verified_file_checks_sha256_and_rejects_untrusted_host() {
         let dir = tempfile::tempdir().unwrap();
         let cancel = AtomicBool::new(false);
@@ -697,20 +841,27 @@ mod tests {
     }
 
     #[test]
-    fn portable_swap_script_parses_cleanly_in_powershell() {
-        let ps = resolve_powershell_path();
-        assert!(ps.is_absolute());
-        let check = Command::new(&ps)
-            .args([
-                "-NoProfile",
-                "-NonInteractive",
-                "-Command",
-                "$e=$null; [void][System.Management.Automation.Language.Parser]::ParseInput($env:QC_SCRIPT, [ref]$null, [ref]$e); if ($e.Count -gt 0) { exit 1 }",
-            ])
-            .env("QC_SCRIPT", PORTABLE_SWAP_SCRIPT)
-            .creation_flags(CREATE_NO_WINDOW)
-            .status()
-            .unwrap();
-        assert!(check.success());
+    fn portable_in_place_swap_replaces_binary_rolls_back_on_error_and_cleans_backup() {
+        let dir = tempfile::tempdir().unwrap();
+        let current = dir.path().join("quickconvert.exe");
+        let staged = dir.path().join(".quickconvert-update-123.exe");
+        std::fs::write(&current, b"old-binary").unwrap();
+        std::fs::write(&staged, b"new-binary").unwrap();
+
+        let backup = replace_portable_exe_in_place(&current, &staged).unwrap();
+        assert_eq!(backup, dir.path().join("quickconvert.exe.old"));
+        assert_eq!(std::fs::read(&current).unwrap(), b"new-binary");
+        assert_eq!(std::fs::read(&backup).unwrap(), b"old-binary");
+        assert!(!staged.exists());
+
+        cleanup_stale_update_backup(&current);
+        assert!(!backup.exists());
+
+        // Missing staged file must roll back current executable cleanly.
+        let missing = dir.path().join("does-not-exist.exe");
+        let err = replace_portable_exe_in_place(&current, &missing);
+        assert!(err.is_err());
+        assert_eq!(std::fs::read(&current).unwrap(), b"new-binary");
+        assert!(!backup.exists());
     }
 }
