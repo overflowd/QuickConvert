@@ -4,3 +4,5 @@
 *.tmp
 installer/Output/
 .DS_Store
+graphify-out/
+.agents/

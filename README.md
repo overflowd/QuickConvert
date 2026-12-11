@@ -15,7 +15,7 @@
 
 Right-click any file in File Explorer, pick **Convert to ▸ `<format>`**, and get the converted file right beside the original — **zero console flash, silent by default, no taskbar clutter, and your files never leave your PC.**
 
-[**⬇ Download Installer (`v0.2.2`)**](https://github.com/overflowd/QuickConvert/releases/latest) · [**📦 Portable ZIP**](https://github.com/overflowd/QuickConvert/releases/latest) · [**⚙️ Supported Formats**](#supported-formats)
+[**⬇ Download Installer (`v0.3.0`)**](https://github.com/overflowd/QuickConvert/releases/latest) · [**📦 Portable ZIP**](https://github.com/overflowd/QuickConvert/releases/latest) · [**⚙️ Supported Formats**](#supported-formats)
 
 </div>
 
@@ -89,6 +89,7 @@ All external CLI processes launch strictly with `CREATE_NO_WINDOW` and live in `
 Open **QuickConvert** from the Start Menu, from **Settings...** inside the context menu, or by running `quickconvert.exe` directly. Configuration is stored in `%AppData%\QuickConvert\config.json`:
 
 - **🌐 Language:** `English` *(default)*, `Türkçe`, or `System Default` (auto-detects Windows locale with English fallback).
+- **🎨 Appearance:** `System` *(default)*, `Light`, or `Dark` Nordic Utility Sheet theme with live switching across Settings and Progress windows.
 - **🔄 In-App Updates:** Automatically checks GitHub Releases on launch (and on demand via **Check for Updates**) with one-click in-app updating for both installed and portable copies.
 - **👁️ Visibility Modes:**
   - **Silent *(Default)*:** No taskbar window; native Windows Toast notifications for errors, long jobs, engine downloads, and optional short-job completion.
@@ -101,13 +102,13 @@ Open **QuickConvert** from the Start Menu, from **Settings...** inside the conte
 ## 📥 Installation & Portable Usage
 
 ### Per-User Windows Installer *(Recommended)*
-Download **`QuickConvert-Setup-0.2.2-x64.exe`** from the [**Latest Release**](https://github.com/overflowd/QuickConvert/releases/latest):
+Download **`QuickConvert-Setup-0.3.0-x64.exe`** from the [**Latest Release**](https://github.com/overflowd/QuickConvert/releases/latest):
 - **No UAC / Administrator prompt** (`PrivilegesRequired=lowest`).
 - Installs to `%LocalAppData%\QuickConvert\` and registers `HKCU` context menu entries automatically.
 - Uninstalling cleans up all `HKCU` Registry entries and optionally asks whether to delete cached engines & settings.
 
 ### Portable ZIP & CLI Usage
-Extract **`QuickConvert-0.2.2-win64-portable.zip`** anywhere and manage context menu registration per user:
+Extract **`QuickConvert-0.3.0-win64-portable.zip`** anywhere and manage context menu registration per user:
 
 ```powershell
 # Register classic context menu entries under HKCU

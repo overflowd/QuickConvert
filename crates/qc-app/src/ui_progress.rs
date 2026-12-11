@@ -1,3 +1,4 @@
+use crate::theme::{self, StatusDotKind};
 use crate::ui_settings::load_window_icon;
 use eframe::egui;
 use qc_core::config::AppConfig;
@@ -74,8 +75,7 @@ pub fn run_progress_window(
         &title,
         options,
         Box::new(move |cc| {
-            cc.egui_ctx
-                .options_mut(|o| o.theme_preference = egui::ThemePreference::System);
+            theme::install(&cc.egui_ctx, config.theme);
             Ok(Box::new(ProgressApp::new(catalog, rx, cancel)))
         }),
     )
@@ -218,7 +218,7 @@ impl ProgressApp {
 
 impl eframe::App for ProgressApp {
     fn clear_color(&self, visuals: &egui::Visuals) -> [f32; 4] {
-        visuals.window_fill().to_normalized_gamma_f32()
+        visuals.panel_fill.to_normalized_gamma_f32()
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
@@ -242,117 +242,168 @@ impl eframe::App for ProgressApp {
             ui.ctx().request_repaint_after(REPAINT_POLL_INTERVAL);
         }
 
-        egui::CentralPanel::default().show(ui, |ui| {
-            ui.vertical(|ui| {
-                ui.add_space(6.0);
+        let pal = theme::palette(ui);
 
-                if let Some((engine, frac)) = self.downloading {
-                    ui.label(format!(
-                        "{}: {}",
-                        self.catalog.t("progress.downloading"),
-                        engine_display_name(engine)
-                    ));
-                    ui.add_space(6.0);
-                    ui.add(egui::ProgressBar::new(frac).show_percentage());
-                } else {
-                    let status_text = if self.done {
-                        if self.failed == 0 {
-                            self.catalog.t("progress.done")
+        egui::CentralPanel::default()
+            .frame(theme::canvas_frame(&pal))
+            .show(ui, |ui| {
+                ui.vertical(|ui| {
+                    theme::sheet_card(ui, |ui| {
+                        if let Some((engine, frac)) = self.downloading {
+                            ui.horizontal(|ui| {
+                                theme::status_dot(ui, StatusDotKind::Busy);
+                                ui.label(
+                                    egui::RichText::new(format!(
+                                        "{}: {}",
+                                        self.catalog.t("progress.downloading"),
+                                        engine_display_name(engine)
+                                    ))
+                                    .strong()
+                                    .color(pal.text_primary),
+                                );
+                            });
+                            ui.add_space(8.0);
+                            theme::progress_bar(ui, frac, None, false, true);
                         } else {
-                            self.catalog.t("progress.done_errors")
-                        }
-                    } else if let Some(name) = &self.current_item {
-                        let shown_index = (self.current_index + 1).min(self.total.max(1));
-                        format!(
-                            "{} ({}/{}): {}",
-                            self.catalog.t("progress.converting"),
-                            shown_index,
-                            self.total.max(1),
-                            name
-                        )
-                    } else {
-                        self.catalog.t("progress.preparing")
-                    };
-
-                    ui.label(status_text);
-                    ui.add_space(6.0);
-
-                    let single_indeterminate = !self.done
-                        && self.total == 1
-                        && self
-                            .item_progress
-                            .get(&0)
-                            .is_some_and(|v| !v.is_finite());
-
-                    if single_indeterminate {
-                        ui.add(egui::ProgressBar::new(0.0).animate(true));
-                    } else {
-                        let progress = if self.done {
-                            1.0
-                        } else if self.total == 0 {
-                            0.0
-                        } else {
-                            let sum: f32 = self
-                                .item_progress
-                                .values()
-                                .filter(|v| v.is_finite())
-                                .map(|v| v.clamp(0.0, 1.0))
-                                .sum();
-                            (sum / self.total as f32).clamp(0.0, 1.0)
-                        };
-                        ui.add(egui::ProgressBar::new(progress).show_percentage());
-                    }
-                }
-
-                ui.add_space(8.0);
-
-                if !self.errors.is_empty() {
-                    egui::ScrollArea::vertical()
-                        .max_height(64.0)
-                        .show(ui, |ui| {
-                            for err in &self.errors {
-                                ui.colored_label(ui.visuals().error_fg_color, err);
-                            }
-                        });
-                    ui.add_space(6.0);
-                }
-
-                let row_h = ui.spacing().interact_size.y;
-                let row_w = ui.available_width().max(0.0);
-                ui.allocate_ui_with_layout(
-                    egui::vec2(row_w, row_h),
-                    egui::Layout::right_to_left(egui::Align::Center),
-                    |ui| {
-                        if self.done {
-                            if self.failed > 0
-                                && ui.button(self.catalog.t("progress.close")).clicked()
-                            {
-                                ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
-                            }
-                        } else {
-                            let label = if self.cancel_requested {
-                                self.catalog.t("progress.cancelling")
+                            let (dot_kind, status_text) = if self.done {
+                                if self.failed == 0 {
+                                    (StatusDotKind::Ready, self.catalog.t("progress.done"))
+                                } else {
+                                    (StatusDotKind::Error, self.catalog.t("progress.done_errors"))
+                                }
+                            } else if let Some(name) = &self.current_item {
+                                let shown_index = (self.current_index + 1).min(self.total.max(1));
+                                (
+                                    StatusDotKind::Busy,
+                                    format!(
+                                        "{} ({}/{}): {}",
+                                        self.catalog.t("progress.converting"),
+                                        shown_index,
+                                        self.total.max(1),
+                                        name
+                                    ),
+                                )
                             } else {
-                                self.catalog.t("progress.cancel")
+                                (StatusDotKind::Busy, self.catalog.t("progress.preparing"))
                             };
-                            if ui
-                                .add_enabled(!self.cancel_requested, egui::Button::new(label))
-                                .clicked()
-                            {
-                                self.cancel.store(true, Ordering::Relaxed);
-                                self.cancel_requested = true;
+
+                            ui.horizontal(|ui| {
+                                theme::status_dot(ui, dot_kind);
+                                ui.add(
+                                    egui::Label::new(
+                                        egui::RichText::new(status_text)
+                                            .strong()
+                                            .color(pal.text_primary),
+                                    )
+                                    .truncate(),
+                                );
+                            });
+                            ui.add_space(8.0);
+
+                            let single_indeterminate = !self.done
+                                && self.total == 1
+                                && self
+                                    .item_progress
+                                    .get(&0)
+                                    .is_some_and(|v| !v.is_finite());
+
+                            if single_indeterminate {
+                                theme::progress_bar(ui, 0.0, None, true, false);
+                            } else {
+                                let progress = if self.done {
+                                    1.0
+                                } else if self.total == 0 {
+                                    0.0
+                                } else {
+                                    let sum: f32 = self
+                                        .item_progress
+                                        .values()
+                                        .filter(|v| v.is_finite())
+                                        .map(|v| v.clamp(0.0, 1.0))
+                                        .sum();
+                                    (sum / self.total as f32).clamp(0.0, 1.0)
+                                };
+                                theme::progress_bar(ui, progress, None, false, true);
                             }
                         }
 
-                        if let Some(output_path) = &self.last_output {
-                            if ui.button(self.catalog.t("progress.open_folder")).clicked() {
-                                let _ = open_in_explorer(output_path);
-                            }
+                        if !self.errors.is_empty() {
+                            ui.add_space(8.0);
+                            egui::Frame::new()
+                                .fill(pal.error_bg)
+                                .stroke(egui::Stroke::new(1.0, pal.error_border))
+                                .corner_radius(egui::CornerRadius::same(6))
+                                .inner_margin(egui::Margin::symmetric(8, 6))
+                                .show(ui, |ui| {
+                                    ui.set_width(ui.available_width());
+                                    egui::ScrollArea::vertical()
+                                        .max_height(56.0)
+                                        .show(ui, |ui| {
+                                            for err in &self.errors {
+                                                ui.colored_label(pal.error, err);
+                                            }
+                                        });
+                                });
                         }
-                    },
-                );
+                    });
+
+                    ui.add_space(10.0);
+
+                    let row_h = ui.spacing().interact_size.y.max(28.0);
+                    let row_w = ui.available_width().max(0.0);
+                    ui.allocate_ui_with_layout(
+                        egui::vec2(row_w, row_h),
+                        egui::Layout::right_to_left(egui::Align::Center),
+                        |ui| {
+                            if self.done {
+                                if self.failed > 0
+                                    && ui
+                                        .add(
+                                            egui::Button::new(self.catalog.t("progress.close"))
+                                                .min_size(egui::vec2(0.0, 28.0)),
+                                        )
+                                        .clicked()
+                                {
+                                    ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
+                                }
+                            } else {
+                                let label = if self.cancel_requested {
+                                    self.catalog.t("progress.cancelling")
+                                } else {
+                                    self.catalog.t("progress.cancel")
+                                };
+                                if ui
+                                    .add_enabled(
+                                        !self.cancel_requested,
+                                        egui::Button::new(label).min_size(egui::vec2(0.0, 28.0)),
+                                    )
+                                    .clicked()
+                                {
+                                    self.cancel.store(true, Ordering::Relaxed);
+                                    self.cancel_requested = true;
+                                }
+                            }
+
+                            if let Some(output_path) = &self.last_output {
+                                let open_resp = if self.done {
+                                    theme::primary_button(
+                                        ui,
+                                        &self.catalog.t("progress.open_folder"),
+                                    )
+                                } else {
+                                    ui.add(
+                                        egui::Button::new(self.catalog.t("progress.open_folder"))
+                                            .min_size(egui::vec2(0.0, 28.0)),
+                                    )
+                                };
+                                if open_resp.clicked() {
+                                    let _ = open_in_explorer(output_path);
+                                }
+                            }
+                        },
+                    );
+                });
             });
-        });
     }
 }
 

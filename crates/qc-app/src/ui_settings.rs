@@ -1,8 +1,9 @@
+use crate::theme::{self, StatusDotKind};
 use crate::{
     format_target_menu_label, sync_context_menu_if_registered, sync_context_menu_registry,
 };
 use eframe::egui;
-use qc_core::config::{AppConfig, LanguageMode, VideoPreset, VisibilityMode};
+use qc_core::config::{AppConfig, LanguageMode, ThemeMode, VideoPreset, VisibilityMode};
 use qc_core::converter::EngineId;
 use qc_core::format::{
     default_menu_targets, valid_targets, Category, Format, MAX_SUBMENU_ITEMS,
@@ -118,8 +119,7 @@ pub fn open_settings_window(config_path: PathBuf) -> Result<(), String> {
         &title,
         options,
         Box::new(move |cc| {
-            cc.egui_ctx
-                .options_mut(|o| o.theme_preference = egui::ThemePreference::System);
+            theme::install(&cc.egui_ctx, config.theme);
             let mut app = SettingsApp::new(config_path, config, os_locale, catalog);
             app.start_update_check(cc.egui_ctx.clone());
             Ok(Box::new(app))
@@ -664,187 +664,258 @@ impl SettingsApp {
     }
 
     fn render_general_tab(&mut self, ui: &mut egui::Ui) {
-        ui.heading(self.catalog.t("settings.general.language"));
-        ui.radio_value(
-            &mut self.config.language,
-            LanguageMode::English,
-            self.catalog.t("settings.general.lang.english"),
-        );
-        ui.radio_value(
-            &mut self.config.language,
-            LanguageMode::Turkish,
-            self.catalog.t("settings.general.lang.turkish"),
-        );
-        ui.radio_value(
-            &mut self.config.language,
-            LanguageMode::SystemDefault,
-            self.catalog.t("settings.general.lang.system"),
-        );
+        let pal = theme::palette(ui);
 
-        ui.add_space(10.0);
-        ui.heading(self.catalog.t("settings.general.visibility"));
-        ui.radio_value(
-            &mut self.config.visibility,
-            VisibilityMode::Silent,
-            self.catalog.t("settings.general.vis.silent"),
-        );
-        ui.radio_value(
-            &mut self.config.visibility,
-            VisibilityMode::TaskbarProgress,
-            self.catalog.t("settings.general.vis.taskbar"),
-        );
-        ui.radio_value(
-            &mut self.config.visibility,
-            VisibilityMode::SystemTray,
-            self.catalog.t("settings.general.vis.tray"),
-        );
-
-        ui.add_space(10.0);
-        ui.checkbox(
-            &mut self.config.notify_on_short_success,
-            self.catalog.t("settings.general.notify_short"),
-        );
-
-        ui.add_space(6.0);
-        ui.checkbox(
-            &mut self.config.recycle_original,
-            self.catalog.t("settings.general.recycle_original"),
-        );
-        ui.indent("recycle_note_indent", |ui| {
-            ui.label(
-                egui::RichText::new(self.catalog.t("settings.general.recycle_note"))
-                    .small()
-                    .weak(),
+        theme::sheet_card(ui, |ui| {
+            theme::section_header(ui, &self.catalog.t("settings.general.language"), None);
+            ui.add_space(4.0);
+            ui.radio_value(
+                &mut self.config.language,
+                LanguageMode::English,
+                self.catalog.t("settings.general.lang.english"),
             );
+            ui.radio_value(
+                &mut self.config.language,
+                LanguageMode::Turkish,
+                self.catalog.t("settings.general.lang.turkish"),
+            );
+            ui.radio_value(
+                &mut self.config.language,
+                LanguageMode::SystemDefault,
+                self.catalog.t("settings.general.lang.system"),
+            );
+
+            theme::subtle_divider(ui);
+
+            ui.horizontal(|ui| {
+                ui.label(
+                    egui::RichText::new(self.catalog.t("settings.general.theme"))
+                        .size(14.0)
+                        .strong()
+                        .color(pal.text_primary),
+                );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let mut changed = false;
+                    changed |= theme::segmented_choice(
+                        ui,
+                        &mut self.config.theme,
+                        ThemeMode::Dark,
+                        &self.catalog.t("settings.general.theme.dark"),
+                    );
+                    changed |= theme::segmented_choice(
+                        ui,
+                        &mut self.config.theme,
+                        ThemeMode::Light,
+                        &self.catalog.t("settings.general.theme.light"),
+                    );
+                    changed |= theme::segmented_choice(
+                        ui,
+                        &mut self.config.theme,
+                        ThemeMode::System,
+                        &self.catalog.t("settings.general.theme.system"),
+                    );
+                    if changed {
+                        theme::apply_theme_preference(ui.ctx(), self.config.theme);
+                    }
+                });
+            });
         });
 
-        ui.add_space(12.0);
-        ui.separator();
-        ui.add_space(6.0);
-        ui.heading(self.catalog.t("settings.general.shell_integration"));
-        ui.horizontal(|ui| {
-            if ui
-                .button(self.catalog.t("settings.general.register"))
-                .clicked()
-            {
-                self.register_menu_now();
-            }
-            if ui
-                .button(self.catalog.t("settings.general.unregister"))
-                .clicked()
-            {
-                self.unregister_menu_now();
-            }
+        ui.add_space(10.0);
+
+        theme::sheet_card(ui, |ui| {
+            theme::section_header(ui, &self.catalog.t("settings.general.visibility"), None);
+            ui.add_space(4.0);
+            ui.radio_value(
+                &mut self.config.visibility,
+                VisibilityMode::Silent,
+                self.catalog.t("settings.general.vis.silent"),
+            );
+            ui.radio_value(
+                &mut self.config.visibility,
+                VisibilityMode::TaskbarProgress,
+                self.catalog.t("settings.general.vis.taskbar"),
+            );
+            ui.radio_value(
+                &mut self.config.visibility,
+                VisibilityMode::SystemTray,
+                self.catalog.t("settings.general.vis.tray"),
+            );
+
+            theme::subtle_divider(ui);
+
+            ui.checkbox(
+                &mut self.config.notify_on_short_success,
+                self.catalog.t("settings.general.notify_short"),
+            );
+
+            ui.add_space(4.0);
+            ui.checkbox(
+                &mut self.config.recycle_original,
+                self.catalog.t("settings.general.recycle_original"),
+            );
+            ui.indent("recycle_note_indent", |ui| {
+                ui.add(
+                    egui::Label::new(
+                        egui::RichText::new(self.catalog.t("settings.general.recycle_note"))
+                            .small()
+                            .color(pal.text_secondary),
+                    )
+                    .wrap(),
+                );
+            });
         });
 
-        ui.add_space(12.0);
-        ui.separator();
-        ui.add_space(6.0);
-        ui.heading(self.catalog.t("settings.general.updates_heading"));
-        ui.label(format!(
-            "{}: v{}",
-            self.catalog.t("settings.general.current_version"),
-            env!("CARGO_PKG_VERSION")
-        ));
-        ui.add_space(4.0);
+        ui.add_space(10.0);
 
         let ctx = ui.ctx().clone();
         let mut req_check = false;
         let mut req_download: Option<ReleaseUpdate> = None;
 
-        match &self.update_state {
-            UpdateState::Idle => {
+        theme::sheet_card(ui, |ui| {
+            theme::section_header(
+                ui,
+                &self.catalog.t("settings.general.shell_integration"),
+                None,
+            );
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
                 if ui
-                    .button(self.catalog.t("settings.general.check_updates"))
+                    .button(self.catalog.t("settings.general.register"))
                     .clicked()
                 {
-                    req_check = true;
+                    self.register_menu_now();
+                }
+                if ui
+                    .button(self.catalog.t("settings.general.unregister"))
+                    .clicked()
+                {
+                    self.unregister_menu_now();
+                }
+            });
+
+            theme::subtle_divider(ui);
+
+            let version_badge = format!("v{}", env!("CARGO_PKG_VERSION"));
+            theme::section_header(
+                ui,
+                &self.catalog.t("settings.general.updates_heading"),
+                Some((&version_badge, false)),
+            );
+            ui.add_space(2.0);
+            ui.label(
+                egui::RichText::new(format!(
+                    "{}: {version_badge}",
+                    self.catalog.t("settings.general.current_version")
+                ))
+                .small()
+                .color(pal.text_secondary),
+            );
+            ui.add_space(6.0);
+
+            match &self.update_state {
+                UpdateState::Idle => {
+                    if ui
+                        .button(self.catalog.t("settings.general.check_updates"))
+                        .clicked()
+                    {
+                        req_check = true;
+                    }
+                }
+                UpdateState::Checking { .. } => {
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.label(
+                            egui::RichText::new(self.catalog.t("settings.general.checking_updates"))
+                                .color(pal.text_secondary),
+                        );
+                    });
+                }
+                UpdateState::UpToDate => {
+                    ui.horizontal(|ui| {
+                        if ui
+                            .button(self.catalog.t("settings.general.check_updates"))
+                            .clicked()
+                        {
+                            req_check = true;
+                        }
+                        theme::status_dot(ui, StatusDotKind::Ready);
+                        ui.label(
+                            egui::RichText::new(self.catalog.t("settings.general.up_to_date"))
+                                .color(pal.text_secondary),
+                        );
+                    });
+                }
+                UpdateState::Available(update) => {
+                    let update_clone = update.clone();
+                    ui.horizontal(|ui| {
+                        theme::status_dot(ui, StatusDotKind::Ready);
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "{}: v{}",
+                                self.catalog.t("settings.general.update_available"),
+                                update_clone.version
+                            ))
+                            .strong()
+                            .color(pal.accent_text),
+                        );
+                    });
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        if theme::primary_button(
+                            ui,
+                            &self.catalog.t("settings.general.update_now"),
+                        )
+                        .clicked()
+                        {
+                            req_download = Some(update_clone.clone());
+                        }
+                        if ui
+                            .button(self.catalog.t("settings.general.check_updates"))
+                            .clicked()
+                        {
+                            req_check = true;
+                        }
+                        ui.hyperlink_to(
+                            self.catalog.t("settings.general.view_release"),
+                            &update_clone.release_url,
+                        );
+                    });
+                }
+                UpdateState::Downloading {
+                    fraction, cancel, ..
+                } => {
+                    ui.horizontal(|ui| {
+                        theme::status_dot(ui, StatusDotKind::Busy);
+                        ui.label(self.catalog.t("settings.general.updating"));
+                        theme::progress_bar(ui, *fraction, Some(180.0), false, true);
+                        if ui.button(self.catalog.t("settings.engines.cancel")).clicked() {
+                            cancel.store(true, Ordering::Relaxed);
+                        }
+                    });
+                }
+                UpdateState::Error(err) => {
+                    let err_text = err.clone();
+                    ui.horizontal(|ui| {
+                        if ui
+                            .button(self.catalog.t("settings.general.check_updates"))
+                            .clicked()
+                        {
+                            req_check = true;
+                        }
+                        theme::status_dot(ui, StatusDotKind::Error);
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "{}: {err_text}",
+                                self.catalog.t("settings.general.update_failed")
+                            ))
+                            .small()
+                            .color(pal.error),
+                        );
+                    });
                 }
             }
-            UpdateState::Checking { .. } => {
-                ui.horizontal(|ui| {
-                    ui.spinner();
-                    ui.label(self.catalog.t("settings.general.checking_updates"));
-                });
-            }
-            UpdateState::UpToDate => {
-                ui.horizontal(|ui| {
-                    if ui
-                        .button(self.catalog.t("settings.general.check_updates"))
-                        .clicked()
-                    {
-                        req_check = true;
-                    }
-                    ui.label(
-                        egui::RichText::new(self.catalog.t("settings.general.up_to_date")).weak(),
-                    );
-                });
-            }
-            UpdateState::Available(update) => {
-                let update_clone = update.clone();
-                ui.label(
-                    egui::RichText::new(format!(
-                        "{}: v{}",
-                        self.catalog.t("settings.general.update_available"),
-                        update_clone.version
-                    ))
-                    .strong(),
-                );
-                ui.add_space(4.0);
-                ui.horizontal(|ui| {
-                    if ui
-                        .button(self.catalog.t("settings.general.update_now"))
-                        .clicked()
-                    {
-                        req_download = Some(update_clone.clone());
-                    }
-                    if ui
-                        .button(self.catalog.t("settings.general.check_updates"))
-                        .clicked()
-                    {
-                        req_check = true;
-                    }
-                    ui.hyperlink_to(
-                        self.catalog.t("settings.general.view_release"),
-                        &update_clone.release_url,
-                    );
-                });
-            }
-            UpdateState::Downloading {
-                fraction, cancel, ..
-            } => {
-                ui.horizontal(|ui| {
-                    ui.label(self.catalog.t("settings.general.updating"));
-                    ui.add(
-                        egui::ProgressBar::new(*fraction)
-                            .desired_width(180.0)
-                            .show_percentage(),
-                    );
-                    if ui.button(self.catalog.t("settings.engines.cancel")).clicked() {
-                        cancel.store(true, Ordering::Relaxed);
-                    }
-                });
-            }
-            UpdateState::Error(err) => {
-                let err_text = err.clone();
-                ui.horizontal(|ui| {
-                    if ui
-                        .button(self.catalog.t("settings.general.check_updates"))
-                        .clicked()
-                    {
-                        req_check = true;
-                    }
-                    ui.label(
-                        egui::RichText::new(format!(
-                            "{}: {err_text}",
-                            self.catalog.t("settings.general.update_failed")
-                        ))
-                        .small()
-                        .color(ui.visuals().error_fg_color),
-                    );
-                });
-            }
-        }
+        });
 
         if req_check {
             self.start_update_check(ctx.clone());
@@ -855,151 +926,169 @@ impl SettingsApp {
     }
 
     fn render_context_menu_tab(&mut self, ui: &mut egui::Ui) {
-        ui.heading(self.catalog.t("settings.menu.categories"));
-        ui.label(
-            egui::RichText::new(self.catalog.t("settings.menu.categories_hint"))
-                .small()
-                .weak(),
-        );
-        ui.add_space(4.0);
-        ui.horizontal_wrapped(|ui| {
-            for (cat, key) in [
-                (Category::Image, "settings.cat.image"),
-                (Category::DocumentData, "settings.cat.document"),
-                (Category::AudioVideo, "settings.cat.audio_video"),
-                (Category::Archive, "settings.cat.archive"),
-            ] {
-                let mut enabled = self.config.enabled_categories.contains(&cat);
-                if ui.checkbox(&mut enabled, self.catalog.t(key)).changed() {
-                    if enabled {
-                        if !self.config.enabled_categories.contains(&cat) {
-                            self.config.enabled_categories.push(cat);
+        let pal = theme::palette(ui);
+
+        theme::sheet_card(ui, |ui| {
+            theme::section_header(ui, &self.catalog.t("settings.menu.categories"), None);
+            ui.add_space(2.0);
+            ui.add(
+                egui::Label::new(
+                    egui::RichText::new(self.catalog.t("settings.menu.categories_hint"))
+                        .small()
+                        .color(pal.text_secondary),
+                )
+                .wrap(),
+            );
+            ui.add_space(8.0);
+            ui.horizontal_wrapped(|ui| {
+                for (cat, key) in [
+                    (Category::Image, "settings.cat.image"),
+                    (Category::DocumentData, "settings.cat.document"),
+                    (Category::AudioVideo, "settings.cat.audio_video"),
+                    (Category::Archive, "settings.cat.archive"),
+                ] {
+                    let mut enabled = self.config.enabled_categories.contains(&cat);
+                    if ui.checkbox(&mut enabled, self.catalog.t(key)).changed() {
+                        if enabled {
+                            if !self.config.enabled_categories.contains(&cat) {
+                                self.config.enabled_categories.push(cat);
+                            }
+                        } else {
+                            self.config.enabled_categories.retain(|&c| c != cat);
                         }
-                    } else {
-                        self.config.enabled_categories.retain(|&c| c != cat);
                     }
+                    ui.add_space(6.0);
                 }
-            }
+            });
+
+            theme::subtle_divider(ui);
+
+            ui.checkbox(
+                &mut self.config.show_settings_in_menu,
+                self.catalog.t("settings.menu.show_settings"),
+            );
         });
 
-        ui.add_space(8.0);
-        ui.checkbox(
-            &mut self.config.show_settings_in_menu,
-            self.catalog.t("settings.menu.show_settings"),
-        );
-
         ui.add_space(10.0);
-        ui.separator();
-        ui.add_space(6.0);
-        ui.heading(self.catalog.t("settings.menu.targets_heading"));
-        ui.label(
-            egui::RichText::new(self.catalog.t("settings.menu.cap_hint"))
-                .small()
-                .weak(),
-        );
-        ui.add_space(6.0);
 
         let src = self.selected_source_format;
         let max_allowed = max_format_targets_allowed(self.config.show_settings_in_menu);
         let mut current = self.current_targets_for(src);
-
-        ui.horizontal(|ui| {
-            ui.label(self.catalog.t("settings.menu.source_format"));
-            egui::ComboBox::from_id_salt("source_format_combo")
-                .selected_text(src.display_label())
-                .show_ui(ui, |ui| {
-                    for &fmt in Format::all() {
-                        ui.selectable_value(
-                            &mut self.selected_source_format,
-                            fmt,
-                            format!("{} (.{})", fmt.display_label(), fmt.extension()),
-                        );
-                    }
-                });
-
-            let count_text = format!("{} / {max_allowed}", current.len());
-            if current.len() > max_allowed {
-                ui.colored_label(ui.visuals().error_fg_color, count_text);
-            } else {
-                ui.label(egui::RichText::new(count_text).strong());
-            }
-
-            if let Some(custom_key) = self.custom_key_for(src) {
-                if ui
-                    .button(self.catalog.t("settings.menu.reset_format"))
-                    .clicked()
-                {
-                    self.config.custom_targets.remove(&custom_key);
-                    current = self.current_targets_for(src);
-                }
-            }
-        });
-
-        if current.len() >= max_allowed {
-            ui.label(
-                egui::RichText::new(self.catalog.t("settings.menu.cap_reached"))
-                    .small()
-                    .weak(),
-            );
-        }
-
-        ui.add_space(6.0);
-        let allowed = valid_targets(src);
-        let active_set: BTreeSet<String> = current
-            .iter()
-            .map(|f| f.extension().to_string())
-            .collect();
-        let router = EngineRouter::with_installed_office(
-            self.config.use_ms_office,
-            self.installed_office,
-            Arc::clone(&self.engine_manager),
-        );
-        let target_labels: Vec<(Format, String)> = allowed
-            .iter()
-            .map(|&dst| {
-                let missing = self.missing_engine_for_ui(&router, src, dst);
-                (dst, format_target_menu_label(missing, &self.catalog, dst))
-            })
-            .collect();
-        let has_engine_hint = target_labels
-            .iter()
-            .any(|(dst, label)| label.len() > dst.display_label().len());
-        let cols = if has_engine_hint { 2 } else { 4 };
-
         let mut modified = false;
-        egui::Grid::new(("target_formats_grid", src, cols))
-            .num_columns(cols)
-            .spacing([18.0, 6.0])
-            .show(ui, |ui| {
-                for (idx, (dst, label)) in target_labels.iter().enumerate() {
-                    let dst = *dst;
-                    let mut checked = active_set.contains(dst.extension());
-                    let can_toggle = checked || current.len() < max_allowed;
-                    if ui
-                        .add_enabled(can_toggle, egui::Checkbox::new(&mut checked, label))
-                        .changed()
-                    {
-                        if checked {
-                            let mut candidate = current.clone();
-                            if !candidate.contains(&dst) {
-                                candidate.push(dst);
-                            }
-                            if validate_menu_selection(&candidate, self.config.show_settings_in_menu)
-                                .is_ok()
-                            {
-                                current = candidate;
-                                modified = true;
-                            }
-                        } else {
-                            current.retain(|&f| f != dst);
-                            modified = true;
+
+        theme::sheet_card(ui, |ui| {
+            let count_text = format!("{} / {max_allowed}", current.len());
+            theme::section_header(
+                ui,
+                &self.catalog.t("settings.menu.targets_heading"),
+                Some((&count_text, current.len() > max_allowed)),
+            );
+            ui.add_space(2.0);
+            ui.add(
+                egui::Label::new(
+                    egui::RichText::new(self.catalog.t("settings.menu.cap_hint"))
+                        .small()
+                        .color(pal.text_secondary),
+                )
+                .wrap(),
+            );
+            ui.add_space(8.0);
+
+            ui.horizontal(|ui| {
+                ui.label(self.catalog.t("settings.menu.source_format"));
+                egui::ComboBox::from_id_salt("source_format_combo")
+                    .selected_text(src.display_label())
+                    .show_ui(ui, |ui| {
+                        for &fmt in Format::all() {
+                            ui.selectable_value(
+                                &mut self.selected_source_format,
+                                fmt,
+                                format!("{} (.{})", fmt.display_label(), fmt.extension()),
+                            );
                         }
-                    }
-                    if (idx + 1) % cols == 0 {
-                        ui.end_row();
+                    });
+
+                if let Some(custom_key) = self.custom_key_for(src) {
+                    if ui
+                        .button(self.catalog.t("settings.menu.reset_format"))
+                        .clicked()
+                    {
+                        self.config.custom_targets.remove(&custom_key);
+                        current = self.current_targets_for(src);
                     }
                 }
             });
+
+            if current.len() >= max_allowed {
+                ui.add_space(4.0);
+                ui.label(
+                    egui::RichText::new(self.catalog.t("settings.menu.cap_reached"))
+                        .small()
+                        .color(pal.warning),
+                );
+            }
+
+            theme::subtle_divider(ui);
+
+            let allowed = valid_targets(src);
+            let active_set: BTreeSet<String> = current
+                .iter()
+                .map(|f| f.extension().to_string())
+                .collect();
+            let router = EngineRouter::with_installed_office(
+                self.config.use_ms_office,
+                self.installed_office,
+                Arc::clone(&self.engine_manager),
+            );
+            let target_labels: Vec<(Format, String)> = allowed
+                .iter()
+                .map(|&dst| {
+                    let missing = self.missing_engine_for_ui(&router, src, dst);
+                    (dst, format_target_menu_label(missing, &self.catalog, dst))
+                })
+                .collect();
+            let has_engine_hint = target_labels
+                .iter()
+                .any(|(dst, label)| label.len() > dst.display_label().len());
+            let cols = if has_engine_hint { 2 } else { 4 };
+
+            egui::Grid::new(("target_formats_grid", src, cols))
+                .num_columns(cols)
+                .spacing([18.0, 7.0])
+                .show(ui, |ui| {
+                    for (idx, (dst, label)) in target_labels.iter().enumerate() {
+                        let dst = *dst;
+                        let mut checked = active_set.contains(dst.extension());
+                        let can_toggle = checked || current.len() < max_allowed;
+                        if ui
+                            .add_enabled(can_toggle, egui::Checkbox::new(&mut checked, label))
+                            .changed()
+                        {
+                            if checked {
+                                let mut candidate = current.clone();
+                                if !candidate.contains(&dst) {
+                                    candidate.push(dst);
+                                }
+                                if validate_menu_selection(
+                                    &candidate,
+                                    self.config.show_settings_in_menu,
+                                )
+                                .is_ok()
+                                {
+                                    current = candidate;
+                                    modified = true;
+                                }
+                            } else {
+                                current.retain(|&f| f != dst);
+                                modified = true;
+                            }
+                        }
+                        if (idx + 1) % cols == 0 {
+                            ui.end_row();
+                        }
+                    }
+                });
+        });
 
         if modified {
             self.set_targets_for(src, current);
@@ -1029,96 +1118,155 @@ impl SettingsApp {
     }
 
     fn render_quality_tab(&mut self, ui: &mut egui::Ui) {
-        ui.heading(self.catalog.t("settings.quality.image"));
-        ui.add(
-            egui::Slider::new(&mut self.config.quality.image_quality, 1..=100)
-                .suffix("%"),
-        );
-
-        ui.add_space(12.0);
-        ui.heading(self.catalog.t("settings.quality.video"));
-        ui.horizontal(|ui| {
-            ui.radio_value(
-                &mut self.config.quality.video_preset,
-                VideoPreset::Fast,
-                self.catalog.t("settings.quality.video.fast"),
+        theme::sheet_card(ui, |ui| {
+            let quality_meta = format!("{}%", self.config.quality.image_quality);
+            theme::section_header(
+                ui,
+                &self.catalog.t("settings.quality.image"),
+                Some((&quality_meta, false)),
             );
-            ui.radio_value(
-                &mut self.config.quality.video_preset,
-                VideoPreset::Balanced,
-                self.catalog.t("settings.quality.video.balanced"),
-            );
-            ui.radio_value(
-                &mut self.config.quality.video_preset,
-                VideoPreset::High,
-                self.catalog.t("settings.quality.video.high"),
+            ui.add_space(8.0);
+            ui.add(
+                egui::Slider::new(&mut self.config.quality.image_quality, 1..=100).suffix("%"),
             );
         });
 
-        ui.add_space(12.0);
-        ui.heading(self.catalog.t("settings.quality.audio"));
-        ui.horizontal(|ui| {
-            for kbps in [128u16, 192u16, 320u16] {
-                ui.radio_value(
-                    &mut self.config.quality.audio_bitrate_kbps,
-                    kbps,
-                    format!("{kbps} kbps"),
+        ui.add_space(10.0);
+
+        theme::sheet_card(ui, |ui| {
+            theme::section_header(ui, &self.catalog.t("settings.quality.video"), None);
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                theme::segmented_choice(
+                    ui,
+                    &mut self.config.quality.video_preset,
+                    VideoPreset::Fast,
+                    &self.catalog.t("settings.quality.video.fast"),
                 );
-            }
+                theme::segmented_choice(
+                    ui,
+                    &mut self.config.quality.video_preset,
+                    VideoPreset::Balanced,
+                    &self.catalog.t("settings.quality.video.balanced"),
+                );
+                theme::segmented_choice(
+                    ui,
+                    &mut self.config.quality.video_preset,
+                    VideoPreset::High,
+                    &self.catalog.t("settings.quality.video.high"),
+                );
+            });
+        });
+
+        ui.add_space(10.0);
+
+        theme::sheet_card(ui, |ui| {
+            theme::section_header(ui, &self.catalog.t("settings.quality.audio"), None);
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                for kbps in [128u16, 192u16, 320u16] {
+                    theme::segmented_choice(
+                        ui,
+                        &mut self.config.quality.audio_bitrate_kbps,
+                        kbps,
+                        &format!("{kbps} kbps"),
+                    );
+                }
+            });
         });
     }
 
     fn render_engines_tab(&mut self, ui: &mut egui::Ui) {
-        ui.heading(self.catalog.t("settings.engines.tier1_heading"));
-        ui.add(
-            egui::Label::new(
-                egui::RichText::new(self.catalog.t("settings.engines.tier1_explain")).weak(),
-            )
-            .wrap(),
-        );
+        let pal = theme::palette(ui);
 
-        ui.add_space(10.0);
-        ui.separator();
-        ui.add_space(6.0);
-        ui.heading(self.catalog.t("settings.engines.office_heading"));
-        ui.add(
-            egui::Label::new(
-                egui::RichText::new(self.catalog.t("settings.engines.tier2_explain")).weak(),
-            )
-            .wrap(),
-        );
-        ui.add_space(4.0);
-        ui.checkbox(
-            &mut self.config.use_ms_office,
-            self.catalog.t("settings.engines.use_office"),
-        );
+        theme::compact_card(ui, |ui| {
+            ui.horizontal(|ui| {
+                theme::status_dot(ui, StatusDotKind::Ready);
+                ui.label(
+                    egui::RichText::new(self.catalog.t("settings.engines.tier1_heading"))
+                        .size(14.5)
+                        .strong()
+                        .color(pal.text_primary),
+                );
+            });
+            ui.add_space(2.0);
+            ui.add(
+                egui::Label::new(
+                    egui::RichText::new(self.catalog.t("settings.engines.tier1_explain"))
+                        .small()
+                        .color(pal.text_secondary),
+                )
+                .wrap(),
+            );
 
-        ui.horizontal(|ui| {
-            for (name_key, detected) in [
-                ("settings.engines.office_word", self.installed_office.word),
-                ("settings.engines.office_excel", self.installed_office.excel),
-                ("settings.engines.office_ppt", self.installed_office.powerpoint),
-            ] {
-                let status_key = if detected {
-                    "settings.engines.available"
-                } else {
-                    "settings.engines.not_detected"
-                };
-                ui.label(format!(
-                    "{}: {}",
-                    self.catalog.t(name_key),
-                    self.catalog.t(status_key)
-                ));
-            }
+            theme::subtle_divider(ui);
+
+            ui.label(
+                egui::RichText::new(self.catalog.t("settings.engines.office_heading"))
+                    .size(14.5)
+                    .strong()
+                    .color(pal.text_primary),
+            );
+            ui.add_space(2.0);
+            ui.add(
+                egui::Label::new(
+                    egui::RichText::new(self.catalog.t("settings.engines.tier2_explain"))
+                        .small()
+                        .color(pal.text_secondary),
+                )
+                .wrap(),
+            );
+            ui.add_space(4.0);
+            ui.checkbox(
+                &mut self.config.use_ms_office,
+                self.catalog.t("settings.engines.use_office"),
+            );
+            ui.add_space(2.0);
+            ui.horizontal_wrapped(|ui| {
+                for (name_key, detected) in [
+                    ("settings.engines.office_word", self.installed_office.word),
+                    ("settings.engines.office_excel", self.installed_office.excel),
+                    ("settings.engines.office_ppt", self.installed_office.powerpoint),
+                ] {
+                    let status_key = if detected {
+                        "settings.engines.available"
+                    } else {
+                        "settings.engines.not_detected"
+                    };
+                    theme::status_dot(
+                        ui,
+                        if detected {
+                            StatusDotKind::Ready
+                        } else {
+                            StatusDotKind::NotInstalled
+                        },
+                    );
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "{}: {}",
+                            self.catalog.t(name_key),
+                            self.catalog.t(status_key)
+                        ))
+                        .small()
+                        .color(if detected {
+                            pal.text_primary
+                        } else {
+                            pal.text_secondary
+                        }),
+                    );
+                    ui.add_space(8.0);
+                }
+            });
         });
 
         ui.add_space(10.0);
-        ui.separator();
-        ui.add_space(6.0);
-        ui.heading(self.catalog.t("settings.engines.tier3_heading"));
+        theme::section_header(ui, &self.catalog.t("settings.engines.tier3_heading"), None);
+        ui.add_space(2.0);
         ui.add(
             egui::Label::new(
-                egui::RichText::new(self.catalog.t("settings.engines.tier3_explain")).weak(),
+                egui::RichText::new(self.catalog.t("settings.engines.tier3_explain"))
+                    .small()
+                    .color(pal.text_secondary),
             )
             .wrap(),
         );
@@ -1134,7 +1282,7 @@ impl SettingsApp {
             let ext_dl = self.external_downloads.get(&status.spec.id);
             let is_downloading = local_dl.is_some() || ext_dl.is_some();
 
-            egui::Frame::group(ui.style()).show(ui, |ui| {
+            theme::compact_card(ui, |ui| {
                 ui.horizontal_top(|ui| {
                     let controls_w = if is_downloading { 220.0 } else { 104.0 };
                     let text_w = (ui.available_width() - controls_w).max(180.0);
@@ -1144,16 +1292,34 @@ impl SettingsApp {
                         egui::Layout::top_down(egui::Align::Min),
                         |ui| {
                             ui.set_max_width(text_w);
-                            ui.label(
-                                egui::RichText::new(format!(
-                                    "{} (v{})",
-                                    status.spec.display_name, status.spec.version
-                                ))
-                                .strong(),
-                            );
+                            let dot_kind = if is_downloading {
+                                StatusDotKind::Busy
+                            } else if status.installed {
+                                StatusDotKind::Ready
+                            } else {
+                                StatusDotKind::NotInstalled
+                            };
+                            ui.horizontal(|ui| {
+                                theme::status_dot(ui, dot_kind);
+                                ui.label(
+                                    egui::RichText::new(format!(
+                                        "{} (v{})",
+                                        status.spec.display_name, status.spec.version
+                                    ))
+                                    .strong()
+                                    .color(pal.text_primary),
+                                );
+                            });
                             if let Some(desc_key) = engine_description_key(status.spec.id) {
                                 ui.add_space(2.0);
-                                ui.add(egui::Label::new(self.catalog.t(desc_key)).wrap());
+                                ui.add(
+                                    egui::Label::new(
+                                        egui::RichText::new(self.catalog.t(desc_key))
+                                            .small()
+                                            .color(pal.text_secondary),
+                                    )
+                                    .wrap(),
+                                );
                                 ui.add_space(2.0);
                             }
                             let state_text = if local_dl.is_none() && ext_dl.is_some() {
@@ -1177,7 +1343,18 @@ impl SettingsApp {
                                     status.spec.license
                                 )
                             };
-                            ui.label(egui::RichText::new(state_text).small().weak());
+                            let state_color = if is_downloading {
+                                pal.warning
+                            } else if status.installed {
+                                pal.accent_text
+                            } else {
+                                pal.text_secondary
+                            };
+                            ui.label(
+                                egui::RichText::new(state_text)
+                                    .small()
+                                    .color(state_color),
+                            );
                         },
                     );
 
@@ -1198,11 +1375,7 @@ impl SettingsApp {
                                 {
                                     dl.cancel.store(true, Ordering::Relaxed);
                                 }
-                                ui.add(
-                                    egui::ProgressBar::new(dl.fraction)
-                                        .desired_width(140.0)
-                                        .show_percentage(),
-                                );
+                                theme::progress_bar(ui, dl.fraction, Some(140.0), false, true);
                             } else if let Some(ext) = ext_dl {
                                 if ui
                                     .button(self.catalog.t("settings.engines.cancel"))
@@ -1210,11 +1383,7 @@ impl SettingsApp {
                                 {
                                     cancel_external_req = Some(status.spec.id);
                                 }
-                                ui.add(
-                                    egui::ProgressBar::new(ext.fraction)
-                                        .desired_width(140.0)
-                                        .show_percentage(),
-                                );
+                                theme::progress_bar(ui, ext.fraction, Some(140.0), false, true);
                             } else if status.installed {
                                 if ui
                                     .button(self.catalog.t("settings.engines.remove"))
@@ -1232,7 +1401,7 @@ impl SettingsApp {
                     );
                 });
             });
-            ui.add_space(4.0);
+            ui.add_space(6.0);
         }
 
         if let Some(engine_id) = download_req {
@@ -1260,18 +1429,24 @@ impl SettingsApp {
             }
         }
     }
+
     fn render_bottom_actions(&mut self, ui: &mut egui::Ui) -> (egui::Rect, egui::Rect) {
-        let row_h = ui.spacing().interact_size.y;
+        let pal = theme::palette(ui);
+        let row_h = ui.spacing().interact_size.y.max(28.0);
         let row_w = ui.available_width().max(0.0);
         ui.allocate_ui_with_layout(
             egui::vec2(row_w, row_h),
             egui::Layout::right_to_left(egui::Align::Center),
             |ui| {
-                let close_resp = ui.button(self.catalog.t("settings.close"));
+                let close_resp = ui.add(
+                    egui::Button::new(self.catalog.t("settings.close"))
+                        .min_size(egui::vec2(0.0, 28.0)),
+                );
                 if close_resp.clicked() {
                     ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
                 }
-                let save_resp = ui.button(self.catalog.t("settings.save_apply"));
+                let save_resp =
+                    theme::primary_button(ui, &self.catalog.t("settings.save_apply"));
                 if save_resp.clicked() {
                     self.save_and_apply();
                 }
@@ -1284,10 +1459,13 @@ impl SettingsApp {
                             egui::Layout::left_to_right(egui::Align::Center),
                             |ui| {
                                 ui.set_max_width(remaining_w);
-                                let mut text = egui::RichText::new(&banner.text);
-                                if banner.is_error {
-                                    text = text.color(ui.visuals().error_fg_color);
-                                }
+                                let text = egui::RichText::new(&banner.text)
+                                    .size(12.0)
+                                    .color(if banner.is_error {
+                                        pal.error
+                                    } else {
+                                        pal.accent_text
+                                    });
                                 ui.add(egui::Label::new(text).truncate());
                             },
                         );
@@ -1309,7 +1487,7 @@ impl Drop for SettingsApp {
 
 impl eframe::App for SettingsApp {
     fn clear_color(&self, visuals: &egui::Visuals) -> [f32; 4] {
-        visuals.window_fill().to_normalized_gamma_f32()
+        visuals.panel_fill.to_normalized_gamma_f32()
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
@@ -1320,65 +1498,64 @@ impl eframe::App for SettingsApp {
         self.poll_updates(ui.ctx());
         self.clear_expired_status(Instant::now(), Some(ui.ctx()));
 
-        egui::Panel::top("settings_tabs").show(ui, |ui| {
-            ui.add_space(4.0);
-            ui.horizontal(|ui| {
-                ui.selectable_value(
-                    &mut self.active_tab,
-                    SettingsTab::General,
-                    self.catalog.t("settings.tab.general"),
-                );
-                ui.selectable_value(
-                    &mut self.active_tab,
-                    SettingsTab::ContextMenu,
-                    self.catalog.t("settings.tab.menu"),
-                );
-                ui.selectable_value(
-                    &mut self.active_tab,
-                    SettingsTab::Quality,
-                    self.catalog.t("settings.tab.quality"),
-                );
-                ui.selectable_value(
-                    &mut self.active_tab,
-                    SettingsTab::Engines,
-                    self.catalog.t("settings.tab.engines"),
-                );
-                if let UpdateState::Available(update) = &self.update_state {
-                    let badge = format!(
-                        "{}: v{}",
-                        self.catalog.t("settings.general.update_available"),
-                        update.version
-                    );
-                    let row_h = ui.spacing().interact_size.y;
-                    let rem_w = ui.available_width().max(0.0);
-                    ui.allocate_ui_with_layout(
-                        egui::vec2(rem_w, row_h),
-                        egui::Layout::right_to_left(egui::Align::Center),
-                        |ui| {
-                            if ui.small_button(badge).clicked() {
-                                self.active_tab = SettingsTab::General;
-                            }
-                        },
-                    );
-                }
-            });
-            ui.add_space(4.0);
-        });
+        let pal = theme::palette(ui);
 
-        egui::Panel::bottom("settings_actions").show(ui, |ui| {
-            ui.add_space(4.0);
-            self.render_bottom_actions(ui);
-            ui.add_space(4.0);
-        });
+        egui::Panel::top("settings_tabs")
+            .frame(theme::header_frame(&pal))
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    for (tab, key) in [
+                        (SettingsTab::General, "settings.tab.general"),
+                        (SettingsTab::ContextMenu, "settings.tab.menu"),
+                        (SettingsTab::Quality, "settings.tab.quality"),
+                        (SettingsTab::Engines, "settings.tab.engines"),
+                    ] {
+                        if theme::nav_tab(ui, self.active_tab == tab, &self.catalog.t(key))
+                            .clicked()
+                        {
+                            self.active_tab = tab;
+                        }
+                    }
 
-        egui::CentralPanel::default().show(ui, |ui| {
-            egui::ScrollArea::vertical().show(ui, |ui| match self.active_tab {
-                SettingsTab::General => self.render_general_tab(ui),
-                SettingsTab::ContextMenu => self.render_context_menu_tab(ui),
-                SettingsTab::Quality => self.render_quality_tab(ui),
-                SettingsTab::Engines => self.render_engines_tab(ui),
+                    if let UpdateState::Available(update) = &self.update_state {
+                        let badge = format!(
+                            "{}: v{}",
+                            self.catalog.t("settings.general.update_available"),
+                            update.version
+                        );
+                        let row_h = ui.spacing().interact_size.y;
+                        let rem_w = ui.available_width().max(0.0);
+                        ui.allocate_ui_with_layout(
+                            egui::vec2(rem_w, row_h),
+                            egui::Layout::right_to_left(egui::Align::Center),
+                            |ui| {
+                                if theme::accent_pill_button(ui, &badge).clicked() {
+                                    self.active_tab = SettingsTab::General;
+                                }
+                            },
+                        );
+                    }
+                });
             });
-        });
+
+        egui::Panel::bottom("settings_actions")
+            .frame(theme::footer_frame(&pal))
+            .show(ui, |ui| {
+                self.render_bottom_actions(ui);
+            });
+
+        egui::CentralPanel::default()
+            .frame(theme::canvas_frame(&pal))
+            .show(ui, |ui| {
+                egui::ScrollArea::vertical()
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| match self.active_tab {
+                        SettingsTab::General => self.render_general_tab(ui),
+                        SettingsTab::ContextMenu => self.render_context_menu_tab(ui),
+                        SettingsTab::Quality => self.render_quality_tab(ui),
+                        SettingsTab::Engines => self.render_engines_tab(ui),
+                    });
+            });
     }
 }
 
@@ -1879,5 +2056,76 @@ mod tests {
             });
         });
         full_output_engines.textures_delta.clear();
+    }
+
+    #[test]
+    fn all_tabs_render_cleanly_in_light_and_dark_themes() {
+        let dir = tempfile::tempdir().unwrap();
+        let manager = Arc::new(EngineManager::new(
+            dir.path().join("engines"),
+            "http://127.0.0.1:9/unused.json".into(),
+        ));
+        let statuses = manager.status_all();
+
+        for mode in [ThemeMode::Light, ThemeMode::Dark] {
+            let ctx = egui::Context::default();
+            theme::install(&ctx, mode);
+            let mut app = SettingsApp {
+                config_path: dir.path().join("config.json"),
+                config: AppConfig {
+                    theme: mode,
+                    ..Default::default()
+                },
+                os_locale: None,
+                catalog: LocaleCatalog::resolve(LanguageMode::Turkish, None),
+                active_tab: SettingsTab::General,
+                selected_source_format: Format::Jpg,
+                engine_manager: Arc::clone(&manager),
+                engine_statuses: statuses.clone(),
+                installed_office: InstalledOffice {
+                    word: true,
+                    excel: false,
+                    powerpoint: true,
+                },
+                downloads: HashMap::new(),
+                external_downloads: HashMap::new(),
+                last_external_poll: Instant::now(),
+                update_state: UpdateState::UpToDate,
+                status_message: None,
+            };
+
+            for tab in [
+                SettingsTab::General,
+                SettingsTab::ContextMenu,
+                SettingsTab::Quality,
+                SettingsTab::Engines,
+            ] {
+                app.active_tab = tab;
+                let raw_input = egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(680.0, 540.0),
+                    )),
+                    ..Default::default()
+                };
+                let mut out = ctx.run_ui(raw_input, |ui| {
+                    let pal = theme::palette(ui);
+                    egui::Panel::bottom("settings_actions")
+                        .frame(theme::footer_frame(&pal))
+                        .show(ui, |ui| {
+                            app.render_bottom_actions(ui);
+                        });
+                    egui::CentralPanel::default()
+                        .frame(theme::canvas_frame(&pal))
+                        .show(ui, |ui| match app.active_tab {
+                            SettingsTab::General => app.render_general_tab(ui),
+                            SettingsTab::ContextMenu => app.render_context_menu_tab(ui),
+                            SettingsTab::Quality => app.render_quality_tab(ui),
+                            SettingsTab::Engines => app.render_engines_tab(ui),
+                        });
+                });
+                out.textures_delta.clear();
+            }
+        }
     }
 }

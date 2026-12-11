@@ -29,6 +29,16 @@ pub enum LanguageMode {
     SystemDefault,
 }
 
+/// Visual theme preference for QuickConvert GUI windows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ThemeMode {
+    #[default]
+    System,
+    Light,
+    Dark,
+}
+
 /// Speed/quality tradeoff for video transcoding.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -64,6 +74,7 @@ impl Default for QualityPresets {
 pub struct AppConfig {
     pub version: u32,
     pub language: LanguageMode,
+    pub theme: ThemeMode,
     pub visibility: VisibilityMode,
     pub notify_on_short_success: bool,
     pub recycle_original: bool,
@@ -79,6 +90,7 @@ impl Default for AppConfig {
         Self {
             version: 1,
             language: LanguageMode::English,
+            theme: ThemeMode::System,
             visibility: VisibilityMode::Silent,
             notify_on_short_success: false,
             recycle_original: false,
@@ -202,6 +214,7 @@ mod tests {
         let missing = AppConfig::load_from(&dir.path().join("missing.json"));
         assert_eq!(missing.version, 1);
         assert_eq!(missing.language, LanguageMode::English);
+        assert_eq!(missing.theme, ThemeMode::System);
         assert_eq!(missing.visibility, VisibilityMode::Silent);
         assert_eq!(missing.quality.image_quality, 90);
         assert_eq!(missing.quality.video_preset, VideoPreset::Balanced);
@@ -252,6 +265,7 @@ mod tests {
         );
         let cfg = AppConfig {
             language: LanguageMode::SystemDefault,
+            theme: ThemeMode::Dark,
             custom_targets,
             ..Default::default()
         };

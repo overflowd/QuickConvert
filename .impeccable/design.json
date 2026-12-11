@@ -1,0 +1,99 @@
+{
+  "schemaVersion": 2,
+  "generatedAt": "2026-12-11T17:42:00+03:00",
+  "title": "Design System: QuickConvert",
+  "extensions": {
+    "colorMeta": {
+      "teal-accent": {
+        "role": "primary",
+        "displayName": "QuickConvert Teal",
+        "canonical": "#0F766E",
+        "tonalRamp": ["#062B28", "#0A4641", "#0D655E", "#0D9488", "#14B8A6", "#5EEAD4", "#A7DDD5", "#E3F5F2"]
+      },
+      "shell-sage-light": {
+        "role": "neutral",
+        "displayName": "Cool-Sage Shell",
+        "canonical": "#F2F5F4",
+        "tonalRamp": ["#131918", "#1B2321", "#2D3936", "#4B5D59", "#829691", "#D6E1DE", "#E8EFED", "#F2F5F4"]
+      }
+    },
+    "typographyMeta": {
+      "heading": { "displayName": "Section Heading", "purpose": "Card and section titles inside Settings and Progress." },
+      "body": { "displayName": "UI Body", "purpose": "Labels, radio/checkbox copy, buttons, and tabs." },
+      "label": { "displayName": "Hint & Meta", "purpose": "Secondary explanatory hints and engine license/size lines." },
+      "mono": { "displayName": "Tabular Readout", "purpose": "Right-aligned counters (12 / 14, 90%, v0.2.2)." }
+    },
+    "shadows": [
+      { "name": "popup-soft", "value": "0 4px 12px rgba(0,0,0,0.09)", "purpose": "Transient ComboBox dropdowns only; windows and cards stay flat." }
+    ],
+    "motion": [
+      { "name": "instant-state", "value": "0ms (immediate mode egui repaint)", "purpose": "Zero gratuitous transition delay in desktop utility controls." }
+    ],
+    "breakpoints": [
+      { "name": "settings-min", "value": "560px" },
+      { "name": "settings-default", "value": "680px" },
+      { "name": "progress-default", "value": "420px" }
+    ]
+  },
+  "components": [
+    {
+      "name": "Primary Button",
+      "kind": "button",
+      "refersTo": "button-primary",
+      "description": "Teal primary commit action for Save & Apply, Update Now, and Open Folder.",
+      "html": "<button class=\"ds-btn-primary\">Save &amp; Apply</button>",
+      "css": ".ds-btn-primary { background: #0F766E; color: #FFFFFF; border: 1px solid #0B5E57; border-radius: 6px; padding: 5px 12px; height: 28px; font: 600 13px 'Segoe UI', system-ui, sans-serif; cursor: pointer; } .ds-btn-primary:hover { background: #0B5E57; }"
+    },
+    {
+      "name": "Nordic Sheet Card",
+      "kind": "card",
+      "refersTo": "sheet-card",
+      "description": "Flat elevated section sheet separated by tonal shell contrast and a 1px hairline border.",
+      "html": "<div class=\"ds-sheet\"><h3>Appearance</h3><p>System, Light, or Dark mode.</p></div>",
+      "css": ".ds-sheet { background: #FFFFFF; border: 1px solid #D6E1DE; border-radius: 8px; padding: 12px 14px; font-family: 'Segoe UI', system-ui, sans-serif; color: #182220; } .ds-sheet h3 { font-size: 15px; font-weight: 600; margin: 0 0 4px; } .ds-sheet p { font-size: 11.5px; color: #4B5D59; margin: 0; }"
+    },
+    {
+      "name": "Active Nav Tab",
+      "kind": "nav",
+      "refersTo": "nav-tab-active",
+      "description": "Top header tab with soft teal wash and 2px bottom indicator bar.",
+      "html": "<button class=\"ds-nav-tab\">General</button>",
+      "css": ".ds-nav-tab { background: #E3F5F2; color: #0B6B63; border: none; border-bottom: 2px solid #0F766E; border-radius: 6px 6px 0 0; padding: 6px 12px; height: 30px; font: 600 13px 'Segoe UI', system-ui, sans-serif; }"
+    },
+    {
+      "name": "Geometric Status Dot",
+      "kind": "custom",
+      "description": "8px geometric state indicator: solid teal for Ready, hollow ring for Not installed, amber ring for Downloading.",
+      "html": "<span class=\"ds-status\"><span class=\"ds-dot-ready\"></span>Installed</span>",
+      "css": ".ds-status { display: inline-flex; align-items: center; gap: 6px; font: 400 12px 'Segoe UI', system-ui, sans-serif; color: #0B6B63; } .ds-dot-ready { width: 8px; height: 8px; border-radius: 50%; background: #0F766E; display: inline-block; }"
+    }
+  ],
+  "narrative": {
+    "northStar": "The Nordic Utility Sheet",
+    "overview": "QuickConvert's GUI surfaces (Settings and Taskbar Progress) follow a restrained, high-clarity utility aesthetic designed for occasional everyday Windows users. Rather than looking like a raw developer debug panel or a loud neon power-tool, the interface rests on a cool-sage tinted shell that lets flat elevated section sheets breathe cleanly without nested boxes or visual noise.",
+    "keyCharacteristics": [
+      "Dual Light and Dark themes (System, Light, Dark) tuned to >=4.5:1 text contrast on every surface.",
+      "Cool-sage tinted canvas separating crisp flat 1px-bordered section sheets — zero nested cards.",
+      "Native Windows Segoe UI typography at locked integer steps paired with Consolas for tabular counters.",
+      "Geometric state dots (solid teal = Ready, hollow ring = Not installed, amber ring = Active download, solid red = Error)."
+    ],
+    "rules": [
+      { "name": "The One-Accent Utility Rule", "body": "QuickConvert teal appears exclusively on active selection, primary commits, progress fill, and Ready state dots — never as decorative backgrounds or inactive chrome.", "section": "colors" },
+      { "name": "The Tinted-Neutral Rule", "body": "Every neutral surface and muted label carries a subtle sage undertone matching the brand icon rather than sterile pure gray.", "section": "colors" },
+      { "name": "The No-Eyebrow Rule", "body": "Section headings stand on their own weight — never place uppercase kicker labels or decorative numbering above headings.", "section": "typography" },
+      { "name": "The Zero-Nesting Rule", "body": "Never place a bordered card inside another card. Separate related groups inside a single sheet with a 1px subtle_divider instead.", "section": "elevation" }
+    ],
+    "dos": [
+      "Do read active colors via theme::palette(ui) so every widget adapts automatically across System, Light, and Dark modes.",
+      "Do use theme::primary_button for at most one primary commit action per viewport (Save & Apply in Settings, Open Folder when Progress completes).",
+      "Do keep tabular numbers (12 / 14, 90%, v0.2.2) right-aligned in section_header metadata using Consolas monospace.",
+      "Do preserve 1px borders and expansion = 0.0 on hover so desktop controls never jitter."
+    ],
+    "donts": [
+      "Don't nest sheet_card or compact_card containers inside each other.",
+      "Don't add thick colored left borders (>1px), glowing shadows, or gradient fills to utility cards.",
+      "Don't use Unicode emojis as status icons inside the desktop GUI; use theme::status_dot instead.",
+      "Don't hardcode Light-only or Dark-only Color32 literals in ui_settings.rs or ui_progress.rs — add tokens to theme::Palette."
+    ]
+  }
+}
