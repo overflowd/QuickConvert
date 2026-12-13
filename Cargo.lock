@@ -857,6 +857,7 @@ dependencies = [
  "profiling",
  "raw-window-handle",
  "web-time",
+ "webbrowser",
  "windows-sys 0.61.2",
  "winit",
 ]
@@ -3012,7 +3013,7 @@ checksum = "d55d956fa96f5ec02be2e13af0e20391a5aa83d6a074e3ad368959d0fab299ea"
 
 [[package]]
 name = "qc-app"
-version = "0.3.4"
+version = "0.3.5"
 dependencies = [
  "eframe",
  "qc-core",
@@ -3024,7 +3025,7 @@ dependencies = [
 
 [[package]]
 name = "qc-core"
-version = "0.3.4"
+version = "0.3.5"
 dependencies = [
  "serde",
  "serde_json",
@@ -3036,7 +3037,7 @@ dependencies = [
 
 [[package]]
 name = "qc-engines"
-version = "0.3.4"
+version = "0.3.5"
 dependencies = [
  "csv",
  "flate2",
@@ -3064,7 +3065,7 @@ dependencies = [
 
 [[package]]
 name = "qc-shell"
-version = "0.3.4"
+version = "0.3.5"
 dependencies = [
  "qc-core",
  "serde",
@@ -4410,6 +4411,22 @@ checksum = "5a6580f308b1fad9207618087a65c04e7a10bc77e02c8e84e9b00dd4b12fa0bb"
 dependencies = [
  "js-sys",
  "wasm-bindgen",
+]
+
+[[package]]
+name = "webbrowser"
+version = "1.2.8"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "13b31216ad837f3f4062538be333d8431d37c11832ef86924a3d0ad50defdc2f"
+dependencies = [
+ "jni",
+ "log",
+ "ndk-context",
+ "objc2 0.6.5",
+ "objc2-app-kit 0.3.2",
+ "objc2-foundation 0.3.2",
+ "url",
+ "web-sys",
 ]
 
 [[package]]
