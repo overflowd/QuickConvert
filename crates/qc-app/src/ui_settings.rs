@@ -1120,9 +1120,7 @@ impl SettingsApp {
         theme::sheet_card(ui, |ui| {
             theme::section_header(ui, &self.catalog.t("settings.quality.image"), None);
             ui.add_space(8.0);
-            ui.add(
-                egui::Slider::new(&mut self.config.quality.image_quality, 1..=100).suffix("%"),
-            );
+            theme::slider(ui, &mut self.config.quality.image_quality, 1..=100, "%");
         });
 
         ui.add_space(10.0);

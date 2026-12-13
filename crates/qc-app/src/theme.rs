@@ -39,34 +39,34 @@ pub struct Palette {
 }
 
 impl Palette {
-    /// Cool-slate Light palette: monochrome Graphite controls paired with whisper Steel Blue signals
-    /// to bridge QuickConvert's Cobalt Blue Windows shell icon without noisy blue buttons.
+    /// Matte Cool-Slate Light palette: zero pure-white glare, clear tonal layering, and monochrome
+    /// Graphite controls paired with whisper Steel Blue signals.
     pub const LIGHT: Self = Self {
-        shell_bg: Color32::from_rgb(244, 246, 249),           // #F4F6F9
-        header_bg: Color32::from_rgb(236, 240, 245),          // #ECF0F5
-        card_bg: Color32::from_rgb(255, 255, 255),            // #FFFFFF
-        control_fill: Color32::from_rgb(248, 250, 252),       // #F8FAFC
-        control_hover: Color32::from_rgb(239, 243, 248),      // #EFF3F8
-        control_active: Color32::from_rgb(227, 233, 242),     // #E3E9F2
-        border: Color32::from_rgb(216, 224, 234),             // #D8E0EA
-        divider: Color32::from_rgb(233, 238, 245),            // #E9EEF5
+        shell_bg: Color32::from_rgb(226, 231, 238),           // #E2E7EE
+        header_bg: Color32::from_rgb(215, 223, 233),          // #D7DFE9
+        card_bg: Color32::from_rgb(241, 244, 248),            // #F1F4F8
+        control_fill: Color32::from_rgb(221, 228, 238),       // #DDE4EE
+        control_hover: Color32::from_rgb(207, 217, 231),      // #CFD9E7
+        control_active: Color32::from_rgb(193, 206, 224),     // #C1CEE0
+        border: Color32::from_rgb(192, 202, 216),             // #C0CAD8
+        divider: Color32::from_rgb(210, 219, 230),            // #D2DBE6
         text_primary: Color32::from_rgb(24, 28, 36),          // #181C24
-        text_secondary: Color32::from_rgb(81, 91, 110),       // #515B6E
-        primary_fill: Color32::from_rgb(32, 37, 46),          // #20252E (15.1:1 with white)
+        text_secondary: Color32::from_rgb(71, 81, 102),       // #475166
+        primary_fill: Color32::from_rgb(32, 37, 46),          // #20252E (14.2:1 with on_primary)
         primary_hover: Color32::from_rgb(20, 24, 31),         // #14181F
-        on_primary: Color32::from_rgb(255, 255, 255),         // #FFFFFF
+        on_primary: Color32::from_rgb(244, 246, 250),         // #F4F6FA
         accent: Color32::from_rgb(59, 111, 212),              // #3B6FD4 (whisper Steel Blue)
-        accent_text: Color32::from_rgb(45, 90, 184),          // #2D5AB8 (6.3:1 on white)
-        accent_soft: Color32::from_rgb(235, 241, 252),        // #EBF1FC
-        accent_soft_border: Color32::from_rgb(194, 213, 245), // #C2D5F5
-        warning: Color32::from_rgb(161, 98, 7),               // #A16207
-        warning_bg: Color32::from_rgb(254, 249, 195),         // #FEF9C3
-        error: Color32::from_rgb(185, 28, 28),                // #B91C1C
-        error_bg: Color32::from_rgb(254, 242, 242),           // #FEF2F2
-        error_border: Color32::from_rgb(248, 196, 196),       // #F8C4C4
-        dot_muted: Color32::from_rgb(142, 154, 171),          // #8E9AAB
-        progress_track: Color32::from_rgb(226, 232, 241),     // #E2E8F1
-        progress_fill: Color32::from_rgb(147, 180, 232),      // #93B4E8 (8.1:1 with dark text)
+        accent_text: Color32::from_rgb(36, 79, 168),          // #244FA8 (6.9:1 on card)
+        accent_soft: Color32::from_rgb(228, 236, 250),        // #E4ECFA
+        accent_soft_border: Color32::from_rgb(166, 192, 236), // #A6C0EC
+        warning: Color32::from_rgb(146, 86, 6),               // #925606
+        warning_bg: Color32::from_rgb(243, 231, 196),         // #F3E7C4
+        error: Color32::from_rgb(180, 27, 27),                // #B41B1B
+        error_bg: Color32::from_rgb(246, 226, 226),           // #F6E2E2
+        error_border: Color32::from_rgb(223, 169, 169),       // #DFA9A9
+        dot_muted: Color32::from_rgb(122, 135, 156),          // #7A879C
+        progress_track: Color32::from_rgb(197, 208, 223),     // #C5D0DF
+        progress_fill: Color32::from_rgb(134, 172, 229),      // #86ACE5 (7.4:1 with dark text)
     };
 
     /// Deep obsidian-slate Dark palette: crisp silver-white monochrome controls paired with soft
@@ -95,7 +95,7 @@ impl Palette {
         error_bg: Color32::from_rgb(56, 22, 22),              // #381616
         error_border: Color32::from_rgb(116, 44, 44),         // #742C2C
         dot_muted: Color32::from_rgb(110, 122, 143),          // #6E7A8F
-        progress_track: Color32::from_rgb(37, 44, 56),        // #252C38
+        progress_track: Color32::from_rgb(44, 53, 69),        // #2C3545
         progress_fill: Color32::from_rgb(53, 85, 140),        // #35558C (6.8:1 with light text)
     };
 
@@ -200,6 +200,7 @@ fn build_style(dark_mode: bool) -> egui::Style {
     style.spacing.interact_size = Vec2::new(40.0, 26.0);
     style.spacing.indent = 20.0;
     style.spacing.slider_width = 240.0;
+    style.spacing.slider_rail_height = 6.0;
     style.spacing.combo_width = 160.0;
     style.spacing.scroll.bar_width = 6.0;
 
@@ -233,6 +234,8 @@ fn build_style(dark_mode: bool) -> egui::Style {
 
     visuals.selection.bg_fill = pal.primary_fill;
     visuals.selection.stroke = Stroke::new(1.5, pal.on_primary);
+    visuals.slider_trailing_fill = true;
+    visuals.handle_shape = egui::style::HandleShape::Circle;
 
     // Noninteractive containers & labels
     visuals.widgets.noninteractive.bg_fill = pal.card_bg;
@@ -540,6 +543,47 @@ pub fn status_dot(ui: &mut egui::Ui, kind: StatusDotKind) {
     }
 }
 
+/// Styled monochrome slider with a recessed unfilled rail, Graphite/Silver trailing fill,
+/// circular handle, and adjacent numeric readout.
+pub fn slider<Num: egui::emath::Numeric>(
+    ui: &mut egui::Ui,
+    value: &mut Num,
+    range: std::ops::RangeInclusive<Num>,
+    suffix: &str,
+) -> egui::Response {
+    let pal = palette(ui);
+    ui.horizontal(|ui| {
+        let slider_resp = ui
+            .scope(|ui| {
+                ui.spacing_mut().slider_rail_height = 6.0;
+                ui.spacing_mut().interact_size.y = 18.0;
+                let visuals = ui.visuals_mut();
+                visuals.slider_trailing_fill = true;
+                visuals.handle_shape = egui::style::HandleShape::Circle;
+                visuals.selection.bg_fill = pal.primary_fill;
+                visuals.widgets.inactive.bg_fill = pal.progress_track;
+                visuals.widgets.inactive.fg_stroke = Stroke::new(1.5, pal.primary_fill);
+                visuals.widgets.hovered.bg_fill = pal.card_bg;
+                visuals.widgets.hovered.fg_stroke = Stroke::new(2.0, pal.accent);
+                visuals.widgets.active.bg_fill = pal.card_bg;
+                visuals.widgets.active.fg_stroke = Stroke::new(2.0, pal.primary_fill);
+
+                ui.add(egui::Slider::new(value, range.clone()).show_value(false))
+            })
+            .inner;
+
+        let drag_resp = ui.add(
+            egui::DragValue::new(value)
+                .range(range)
+                .speed(0.5)
+                .suffix(suffix),
+        );
+
+        slider_resp.union(drag_resp)
+    })
+    .inner
+}
+
 /// Styled monochrome progress bar aligned to the Nordic Utility Sheet track & radius.
 pub fn progress_bar(
     ui: &mut egui::Ui,
@@ -593,6 +637,78 @@ mod tests {
         assert_ne!(light.text_primary, dark.text_primary);
         assert_ne!(light.shell_bg, light.card_bg);
         assert_ne!(dark.shell_bg, dark.card_bg);
+    }
+
+    fn relative_luminance(c: Color32) -> f64 {
+        let lin = |v: u8| {
+            let s = v as f64 / 255.0;
+            if s <= 0.03928 {
+                s / 12.92
+            } else {
+                ((s + 0.055) / 1.055).powf(2.4)
+            }
+        };
+        0.2126 * lin(c.r()) + 0.7152 * lin(c.g()) + 0.0722 * lin(c.b())
+    }
+
+    fn contrast_ratio(a: Color32, b: Color32) -> f64 {
+        let la = relative_luminance(a);
+        let lb = relative_luminance(b);
+        (la.max(lb) + 0.05) / (la.min(lb) + 0.05)
+    }
+
+    #[test]
+    fn light_palette_avoids_pure_white_glare_and_keeps_visible_slider_track() {
+        let light = Palette::LIGHT;
+        let pure_white = Color32::from_rgb(255, 255, 255);
+        for surface in [
+            light.shell_bg,
+            light.header_bg,
+            light.card_bg,
+            light.control_fill,
+        ] {
+            assert_ne!(surface, pure_white, "light surface should stay matte off-white");
+        }
+        assert!(
+            contrast_ratio(light.card_bg, light.progress_track) >= 1.35,
+            "unfilled slider track must clearly separate from light card surface"
+        );
+        assert!(
+            contrast_ratio(light.primary_fill, light.card_bg) >= 10.0,
+            "Graphite trailing fill must clearly contrast with light card surface"
+        );
+    }
+
+    #[test]
+    fn build_style_enables_graphite_slider_trailing_fill() {
+        for dark_mode in [false, true] {
+            let style = build_style(dark_mode);
+            let pal = Palette::for_dark_mode(dark_mode);
+            assert!(style.visuals.slider_trailing_fill);
+            assert_eq!(style.visuals.selection.bg_fill, pal.primary_fill);
+            assert_eq!(style.visuals.handle_shape, egui::style::HandleShape::Circle);
+        }
+    }
+
+    #[test]
+    fn text_pairs_meet_wcag_aa_contrast_in_both_themes() {
+        for pal in [Palette::LIGHT, Palette::DARK] {
+            for (name, fg, bg) in [
+                ("primary on card", pal.text_primary, pal.card_bg),
+                ("secondary on card", pal.text_secondary, pal.card_bg),
+                ("secondary on header", pal.text_secondary, pal.header_bg),
+                ("on_primary on primary", pal.on_primary, pal.primary_fill),
+                ("accent_text on card", pal.accent_text, pal.card_bg),
+                ("warning on warning_bg", pal.warning, pal.warning_bg),
+                ("error on error_bg", pal.error, pal.error_bg),
+            ] {
+                let ratio = contrast_ratio(fg, bg);
+                assert!(
+                    ratio >= 4.5,
+                    "{name} contrast ratio {ratio:.2}:1 is below WCAG AA 4.5:1"
+                );
+            }
+        }
     }
 
     #[test]
