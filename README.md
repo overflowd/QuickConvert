@@ -7,6 +7,7 @@
 **Fast, 100% offline file conversion directly from the classic Windows right-click context menu.**
 
 [![Latest Release](https://img.shields.io/github/v/release/overflowd/QuickConvert?color=2563EB&label=Release&style=for-the-badge)](https://github.com/overflowd/QuickConvert/releases/latest)
+[![CI](https://img.shields.io/github/actions/workflow/status/overflowd/QuickConvert/ci.yml?branch=main&label=CI&style=for-the-badge)](https://github.com/overflowd/QuickConvert/actions/workflows/ci.yml)
 [![Platform](https://img.shields.io/badge/Windows-10%20%2F%2011%20x64-0078D6?style=for-the-badge&logo=windows&logoColor=white)](https://github.com/overflowd/QuickConvert/releases/latest)
 [![Built with Rust](https://img.shields.io/badge/Built%20with-Rust-DEA584?style=for-the-badge&logo=rust&logoColor=black)](https://www.rust-lang.org/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-10B981?style=for-the-badge)](LICENSE)
