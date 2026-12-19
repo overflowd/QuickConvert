@@ -183,17 +183,18 @@ fn load_windows_font(filename: &str) -> Option<Vec<u8>> {
 
 fn build_style(dark_mode: bool) -> egui::Style {
     let pal = Palette::for_dark_mode(dark_mode);
-    let mut style = egui::Style::default();
-
-    // Locked integer-step type scale for calm Operate-mode readability.
-    style.text_styles = [
-        (TextStyle::Heading, FontId::new(15.0, FontFamily::Proportional)),
-        (TextStyle::Body, FontId::new(13.0, FontFamily::Proportional)),
-        (TextStyle::Button, FontId::new(13.0, FontFamily::Proportional)),
-        (TextStyle::Small, FontId::new(11.5, FontFamily::Proportional)),
-        (TextStyle::Monospace, FontId::new(12.0, FontFamily::Monospace)),
-    ]
-    .into();
+    let mut style = egui::Style {
+        // Locked integer-step type scale for calm Operate-mode readability.
+        text_styles: [
+            (TextStyle::Heading, FontId::new(15.0, FontFamily::Proportional)),
+            (TextStyle::Body, FontId::new(13.0, FontFamily::Proportional)),
+            (TextStyle::Button, FontId::new(13.0, FontFamily::Proportional)),
+            (TextStyle::Small, FontId::new(11.5, FontFamily::Proportional)),
+            (TextStyle::Monospace, FontId::new(12.0, FontFamily::Monospace)),
+        ]
+        .into(),
+        ..Default::default()
+    };
 
     style.spacing.item_spacing = Vec2::new(8.0, 6.0);
     style.spacing.button_padding = Vec2::new(12.0, 5.0);
