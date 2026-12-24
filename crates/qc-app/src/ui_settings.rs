@@ -1117,8 +1117,19 @@ impl SettingsApp {
     }
 
     fn render_quality_tab(&mut self, ui: &mut egui::Ui) {
+        let pal = theme::palette(ui);
+
         theme::sheet_card(ui, |ui| {
             theme::section_header(ui, &self.catalog.t("settings.quality.image"), None);
+            ui.add_space(2.0);
+            ui.add(
+                egui::Label::new(
+                    egui::RichText::new(self.catalog.t("settings.quality.image_hint"))
+                        .small()
+                        .color(pal.text_secondary),
+                )
+                .wrap(),
+            );
             ui.add_space(8.0);
             theme::slider(ui, &mut self.config.quality.image_quality, 1..=100, "%");
         });
@@ -1127,6 +1138,15 @@ impl SettingsApp {
 
         theme::sheet_card(ui, |ui| {
             theme::section_header(ui, &self.catalog.t("settings.quality.video"), None);
+            ui.add_space(2.0);
+            ui.add(
+                egui::Label::new(
+                    egui::RichText::new(self.catalog.t("settings.quality.video_hint"))
+                        .small()
+                        .color(pal.text_secondary),
+                )
+                .wrap(),
+            );
             ui.add_space(8.0);
             ui.horizontal(|ui| {
                 theme::segmented_choice(
@@ -1154,6 +1174,15 @@ impl SettingsApp {
 
         theme::sheet_card(ui, |ui| {
             theme::section_header(ui, &self.catalog.t("settings.quality.audio"), None);
+            ui.add_space(2.0);
+            ui.add(
+                egui::Label::new(
+                    egui::RichText::new(self.catalog.t("settings.quality.audio_hint"))
+                        .small()
+                        .color(pal.text_secondary),
+                )
+                .wrap(),
+            );
             ui.add_space(8.0);
             ui.horizontal(|ui| {
                 for kbps in [128u16, 192u16, 320u16] {

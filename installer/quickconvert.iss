@@ -2,7 +2,7 @@
 ; Requires no Administrator privileges (installs to %LocalAppData%\QuickConvert).
 
 #define MyAppName "QuickConvert"
-#define MyAppVersion "0.3.5"
+#define MyAppVersion "0.3.6"
 #define MyAppPublisher "QuickConvert Contributors"
 #define MyAppURL "https://github.com/overflowd/QuickConvert"
 #define MyAppExeName "quickconvert.exe"

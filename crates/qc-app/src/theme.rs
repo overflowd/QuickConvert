@@ -211,7 +211,8 @@ fn build_style(dark_mode: bool) -> egui::Style {
         Visuals::light()
     };
 
-    visuals.override_text_color = Some(pal.text_primary);
+    // Keep None so selected widgets (e.g. ComboBox items) use selection.stroke instead of text_primary.
+    visuals.override_text_color = None;
     visuals.weak_text_color = Some(pal.text_secondary);
     visuals.hyperlink_color = pal.accent_text;
     visuals.warn_fg_color = pal.warning;
@@ -606,7 +607,10 @@ pub fn progress_bar(
     if show_percentage {
         bar = bar.show_percentage();
     }
-    ui.add(bar);
+    ui.scope(|ui| {
+        ui.visuals_mut().override_text_color = Some(pal.text_primary);
+        ui.add(bar);
+    });
 }
 
 #[cfg(test)]
@@ -725,5 +729,108 @@ mod tests {
             ctx.options(|o| o.theme_preference),
             egui::ThemePreference::Light
         );
+    }
+
+    fn collect_text_colors(
+        shape: &egui::Shape,
+        out: &mut Vec<(String, Color32)>,
+    ) {
+        match shape {
+            egui::Shape::Text(text_shape) => {
+                let color = if let Some(c) = text_shape.override_text_color {
+                    c
+                } else {
+                    let section_color = text_shape
+                        .galley
+                        .job
+                        .sections
+                        .first()
+                        .map(|s| s.format.color)
+                        .unwrap_or(Color32::PLACEHOLDER);
+                    if section_color == Color32::PLACEHOLDER {
+                        text_shape.fallback_color
+                    } else {
+                        section_color
+                    }
+                };
+                out.push((text_shape.galley.text().to_owned(), color));
+            }
+            egui::Shape::Vec(shapes) => {
+                for s in shapes {
+                    collect_text_colors(s, out);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    #[test]
+    fn selected_selectable_value_and_progress_bar_keep_high_contrast_text() {
+        for (mode, dark_mode) in [(ThemeMode::Light, false), (ThemeMode::Dark, true)] {
+            let pal = Palette::for_dark_mode(dark_mode);
+            let ctx = egui::Context::default();
+            install(&ctx, mode);
+
+            let raw_input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(400.0, 200.0),
+                )),
+                ..Default::default()
+            };
+
+            let mut current = "png";
+            let mut out = ctx.run_ui(raw_input, |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    ui.selectable_value(&mut current, "jpg", "JPG (.jpg)");
+                    ui.selectable_value(&mut current, "png", "PNG (.png)");
+                    progress_bar(ui, 0.5, Some(160.0), false, true);
+                });
+            });
+            out.textures_delta.clear();
+
+            let mut texts = Vec::new();
+            for clipped in &out.shapes {
+                collect_text_colors(&clipped.shape, &mut texts);
+            }
+
+            let selected_color = texts
+                .iter()
+                .find(|(t, _)| t == "PNG (.png)")
+                .map(|(_, c)| *c)
+                .expect("selected item text must render");
+            assert_eq!(
+                selected_color, pal.on_primary,
+                "selected ComboBox item must use on_primary text color in {mode:?}"
+            );
+            assert!(
+                contrast_ratio(selected_color, pal.primary_fill) >= 4.5,
+                "selected item text must contrast with primary_fill in {mode:?}"
+            );
+
+            let unselected_color = texts
+                .iter()
+                .find(|(t, _)| t == "JPG (.jpg)")
+                .map(|(_, c)| *c)
+                .expect("unselected item text must render");
+            assert_eq!(
+                unselected_color, pal.text_primary,
+                "unselected ComboBox item must use text_primary in {mode:?}"
+            );
+
+            let progress_color = texts
+                .iter()
+                .find(|(t, _)| t == "50%")
+                .map(|(_, c)| *c)
+                .expect("progress percentage text must render");
+            assert_eq!(
+                progress_color, pal.text_primary,
+                "progress bar text must stay text_primary in {mode:?}"
+            );
+            assert!(
+                contrast_ratio(progress_color, pal.progress_fill) >= 4.5,
+                "progress text must contrast with progress_fill in {mode:?}"
+            );
+        }
     }
 }
