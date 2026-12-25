@@ -94,7 +94,7 @@ Open **QuickConvert** from the Start Menu, from **Settings...** inside the conte
 - **🔄 In-App Updates:** Automatically checks GitHub Releases on launch (and on demand via **Check for Updates**) with one-click in-app updating for both installed and portable copies.
 - **👁️ Visibility Modes:**
   - **Silent *(Default)*:** No taskbar window; native Windows Toast notifications for errors, long jobs, engine downloads, and optional short-job completion.
-  - **Taskbar Progress Window:** Compact live progress window with per-file progress, **Cancel**, and **Open Folder**.
+  - **Progress Window:** Compact live progress window with per-file progress, **Cancel**, and **Open Folder**.
   - **System Tray:** Quiet notification-area icon while conversions run.
 - **🎛️ Context Menu & Quality:** Toggle categories, customize per-format target lists (enforcing Explorer's 16-item submenu cap), tune image quality (`1–100`), video speed preset (`Fast / Balanced / High`), audio bitrate (`128 / 192 / 320 kbps`), and manage downloaded Tier 3 engines.
 
