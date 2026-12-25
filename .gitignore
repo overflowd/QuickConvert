@@ -1,11 +1,4 @@
-.superpowers/
-/docs/
 /target
 *.tmp
 installer/Output/
 .DS_Store
-graphify-out/
-.agents/
-.impeccable/
-DESIGN.md
-PRODUCT.md
