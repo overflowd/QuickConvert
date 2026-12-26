@@ -1,0 +1,167 @@
+name: Publish Packages (Scoop & WinGet)
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to publish (e.g. v0.3.7). Leave empty for latest release."
+        required: false
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  update-manifests:
+    name: Update Scoop & Local WinGet Manifests
+    if: github.event_name == 'workflow_dispatch' || !github.event.release.prerelease
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          ref: main
+
+      - name: Resolve release metadata and update manifests
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          INPUT_TAG: ${{ inputs.tag }}
+          EVENT_TAG: ${{ github.event.release.tag_name }}
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          import re
+          import subprocess
+          from pathlib import Path
+
+          tag = os.environ.get("INPUT_TAG") or os.environ.get("EVENT_TAG")
+          if not tag:
+              tag = subprocess.check_output(
+                  ["gh", "release", "view", "--json", "tagName", "--jq", ".tagName"],
+                  text=True,
+              ).strip()
+
+          version = tag.lstrip("v")
+          meta = json.loads(
+              subprocess.check_output(
+                  ["gh", "release", "view", tag, "--json", "publishedAt,assets"],
+                  text=True,
+              )
+          )
+          release_date = meta["publishedAt"][:10]
+
+          sums = {}
+          for asset in meta.get("assets", []):
+              digest = asset.get("digest") or ""
+              if digest.startswith("sha256:"):
+                  sums[asset["name"]] = digest.split(":", 1)[1].lower()
+
+          if len(sums) < 2:
+              raw = subprocess.check_output(
+                  ["gh", "release", "download", tag, "-p", "SHA256SUMS.txt", "-O", "-"],
+                  text=True,
+              )
+              for line in raw.splitlines():
+                  parts = line.strip().split()
+                  if len(parts) >= 2:
+                      sums[parts[1].lstrip("*")] = parts[0].lower()
+
+          zip_name = f"QuickConvert-{version}-win64-portable.zip"
+          exe_name = f"QuickConvert-Setup-{version}-x64.exe"
+          zip_sha = sums.get(zip_name)
+          exe_sha = sums.get(exe_name)
+          if not zip_sha or not exe_sha:
+              raise SystemExit(f"Missing release asset checksums for {tag}: {list(sums.keys())}")
+
+          # 1. Update Scoop manifest
+          scoop_path = Path("bucket/quickconvert.json")
+          scoop = json.loads(scoop_path.read_text(encoding="utf-8"))
+          scoop["version"] = version
+          scoop["architecture"]["64bit"]["url"] = (
+              f"https://github.com/overflowd/QuickConvert/releases/download/{tag}/{zip_name}"
+          )
+          scoop["architecture"]["64bit"]["hash"] = zip_sha
+          scoop_path.write_text(json.dumps(scoop, indent=4) + "\n", encoding="utf-8")
+
+          # 2. Update local WinGet manifests
+          winget_dir = Path("packaging/winget")
+          for fname in [
+              "overflowd.QuickConvert.yaml",
+              "overflowd.QuickConvert.installer.yaml",
+              "overflowd.QuickConvert.locale.en-US.yaml",
+          ]:
+              p = winget_dir / fname
+              text = p.read_text(encoding="utf-8")
+              text = re.sub(r"(?m)^PackageVersion: .*$", f"PackageVersion: {version}", text)
+              text = re.sub(r"(?m)^ReleaseDate: .*$", f"ReleaseDate: {release_date}", text)
+              text = re.sub(
+                  r"(?m)^  InstallerUrl: .*$",
+                  f"  InstallerUrl: https://github.com/overflowd/QuickConvert/releases/download/{tag}/{exe_name}",
+                  text,
+              )
+              text = re.sub(
+                  r"(?m)^  InstallerSha256: .*$",
+                  f"  InstallerSha256: {exe_sha.upper()}",
+                  text,
+              )
+              text = re.sub(
+                  r"(?m)^ReleaseNotesUrl: .*$",
+                  f"ReleaseNotesUrl: https://github.com/overflowd/QuickConvert/releases/tag/{tag}",
+                  text,
+              )
+              p.write_text(text, encoding="utf-8")
+
+          print(f"Updated Scoop and local WinGet manifests to {version} ({release_date})")
+          PY
+
+      - name: Commit updated manifests
+        run: |
+          if git diff --quiet; then
+            echo "No manifest changes to commit."
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add bucket/quickconvert.json packaging/winget
+          git commit -m "chore(release): update Scoop and WinGet manifests [skip ci]"
+          git push origin main
+
+  publish-winget:
+    name: Submit Update PR to microsoft/winget-pkgs
+    if: github.event_name == 'workflow_dispatch' || !github.event.release.prerelease
+    runs-on: windows-latest
+
+    steps:
+      - name: Resolve tag and check WINGET_TOKEN
+        id: check
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          WINGET_TOKEN: ${{ secrets.WINGET_TOKEN }}
+          INPUT_TAG: ${{ inputs.tag }}
+          EVENT_TAG: ${{ github.event.release.tag_name }}
+        run: |
+          $tag = if ($env:INPUT_TAG) { $env:INPUT_TAG } elseif ($env:EVENT_TAG) { $env:EVENT_TAG } else { (gh release view --repo ${{ github.repository }} --json tagName --jq '.tagName').Trim() }
+          "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          if ([string]::IsNullOrWhiteSpace($env:WINGET_TOKEN)) {
+            Write-Warning "WINGET_TOKEN secret is not set. Add a GitHub PAT with 'public_repo' scope as WINGET_TOKEN in repository secrets to automate microsoft/winget-pkgs PRs."
+            "has_token=false" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          } else {
+            "has_token=true" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          }
+
+      - name: Publish to WinGet
+        if: steps.check.outputs.has_token == 'true'
+        uses: vedantmgoyal9/winget-releaser@v2
+        with:
+          identifier: overflowd.QuickConvert
+          installers-regex: 'QuickConvert-Setup-.*-x64\.exe$'
+          release-tag: ${{ steps.check.outputs.tag }}
+          release-notes-url: https://github.com/overflowd/QuickConvert/releases/tag/${{ steps.check.outputs.tag }}
+          token: ${{ secrets.WINGET_TOKEN }}
