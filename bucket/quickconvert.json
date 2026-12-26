@@ -1,0 +1,37 @@
+{
+    "version": "0.3.6",
+    "description": "Offline multi-format Windows file converter integrated into the classic right-click context menu",
+    "homepage": "https://github.com/overflowd/QuickConvert",
+    "license": "MIT",
+    "architecture": {
+        "64bit": {
+            "url": "https://github.com/overflowd/QuickConvert/releases/download/v0.3.6/QuickConvert-0.3.6-win64-portable.zip",
+            "hash": "4df0c55afb4df8f8e830f8cb9208e8e5ebf8c6cbf4538120f2236d2a8855aabe"
+        }
+    },
+    "bin": "quickconvert.exe",
+    "shortcuts": [
+        [
+            "quickconvert.exe",
+            "QuickConvert",
+            "settings"
+        ]
+    ],
+    "post_install": [
+        "& \"$dir\\quickconvert.exe\" register"
+    ],
+    "pre_uninstall": [
+        "& \"$dir\\quickconvert.exe\" unregister"
+    ],
+    "checkver": "github",
+    "autoupdate": {
+        "architecture": {
+            "64bit": {
+                "url": "https://github.com/overflowd/QuickConvert/releases/download/v$version/QuickConvert-$version-win64-portable.zip"
+            }
+        },
+        "hash": {
+            "url": "$baseurl/SHA256SUMS.txt"
+        }
+    }
+}

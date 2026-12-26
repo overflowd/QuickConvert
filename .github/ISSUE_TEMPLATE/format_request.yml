@@ -1,0 +1,33 @@
+name: Format Request
+description: Suggest a new file format or conversion path.
+title: "[Format]: "
+labels: ["enhancement"]
+body:
+  - type: input
+    id: source
+    attributes:
+      label: Source format(s)
+      placeholder: "e.g. .jxl, .epub, .flac"
+    validations:
+      required: true
+  - type: input
+    id: target
+    attributes:
+      label: Target format(s)
+      placeholder: "e.g. .png, .pdf, .mp3"
+    validations:
+      required: true
+  - type: textarea
+    id: use_case
+    attributes:
+      label: Use case
+      description: Explain how often you need this conversion and any important options (quality, multi-page, metadata, etc.).
+    validations:
+      required: true
+  - type: textarea
+    id: engine
+    attributes:
+      label: Suggested engine or Rust crate (optional)
+      description: Mention if an existing Tier 3 engine (FFmpeg, ImageMagick, LibreOffice, Poppler) already supports it, or link a pure-Rust crate.
+    validations:
+      required: false

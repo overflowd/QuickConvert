@@ -17,7 +17,7 @@ Right-click any file in File Explorer, choose **Convert to ▸ `<format>`**, and
 
 <br />
 
-<img src="assets/screenshots/context-menu.png" width="520" alt="QuickConvert right-click context menu in Windows File Explorer" />
+<img src="assets/demo.gif" width="720" alt="QuickConvert right-click conversion demo in Windows File Explorer" />
 
 </div>
 
@@ -92,9 +92,13 @@ Open **QuickConvert** from the Start Menu, from **Settings...** inside the conte
 </p>
 
 <details>
-<summary>More screenshots: Context Menu, Quality, and Engines</summary>
+<summary>More screenshots: Context Menu, Settings Tabs, and Engines</summary>
 
 <br />
+
+<p align="center">
+  <img src="assets/screenshots/context-menu.png" width="520" alt="QuickConvert right-click context menu in Windows File Explorer" />
+</p>
 
 <p align="center">
   <img src="assets/screenshots/settings-context-menu.png" width="720" alt="QuickConvert Settings — Context Menu tab" />
@@ -119,6 +123,14 @@ Download **`QuickConvert-Setup-0.3.6-x64.exe`** from the [Latest Release](https:
 - No UAC / Administrator prompt (`PrivilegesRequired=lowest`).
 - Installs to `%LocalAppData%\QuickConvert\` and registers `HKCU` context menu entries automatically.
 - Uninstalling removes all `HKCU` Registry entries and optionally asks whether to delete cached engines and settings.
+
+### Scoop
+Install via the built-in Scoop bucket (registers the context menu automatically and unregisters cleanly on uninstall):
+
+```powershell
+scoop bucket add quickconvert https://github.com/overflowd/QuickConvert
+scoop install quickconvert
+```
 
 ### Portable ZIP & CLI Usage
 Extract **`QuickConvert-0.3.6-win64-portable.zip`** anywhere and manage context menu registration per user:

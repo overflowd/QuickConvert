@@ -1,0 +1,52 @@
+name: Bug Report
+description: Report a conversion error, context menu issue, or UI bug.
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: input
+    id: version
+    attributes:
+      label: QuickConvert version & install type
+      placeholder: "e.g. v0.3.6 (Installer or Portable ZIP)"
+    validations:
+      required: true
+  - type: dropdown
+    id: os
+    attributes:
+      label: Windows version
+      options:
+        - Windows 11 (x64)
+        - Windows 10 (x64)
+    validations:
+      required: true
+  - type: input
+    id: formats
+    attributes:
+      label: Source & target format (if applicable)
+      placeholder: "e.g. HEIC -> PNG, MKV -> MP4, PDF -> JPG"
+    validations:
+      required: false
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened?
+      description: Describe the bug and what you expected instead.
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Steps to reproduce
+      placeholder: |
+        1. Right-click on ...
+        2. Choose Convert to -> ...
+        3. Observe error / behavior
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Error message or screenshots
+      description: Paste any error text from the Progress window or Toast notification, or attach a screenshot.
+    validations:
+      required: false
