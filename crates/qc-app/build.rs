@@ -42,7 +42,8 @@ fn try_compile_with_windres(ico_path: &Path, out_dir: &Path, obj_path: &Path, is
     let rc_path = out_dir.join("quickconvert.rc");
     let escaped_ico = ico_path.to_string_lossy().replace('\\', "/");
     let rc_contents = format!(
-        r#"1 ICON "{escaped_ico}"
+        r#"#pragma code_page(65001)
+1 ICON "{escaped_ico}"
 
 1 VERSIONINFO
 FILEVERSION {major},{minor},{patch},0
@@ -57,11 +58,11 @@ BEGIN
     BEGIN
         BLOCK "040904B0"
         BEGIN
-            VALUE "CompanyName", "QuickConvert Contributors\0"
+            VALUE "CompanyName", "Atalay Çelik\0"
             VALUE "FileDescription", "QuickConvert - Right-Click File Converter\0"
             VALUE "FileVersion", "{pkg_version}\0"
             VALUE "InternalName", "quickconvert\0"
-            VALUE "LegalCopyright", "Copyright (c) QuickConvert Contributors (MIT License)\0"
+            VALUE "LegalCopyright", "Copyright (c) 2026 Atalay Çelik (MIT License)\0"
             VALUE "OriginalFilename", "quickconvert.exe\0"
             VALUE "ProductName", "QuickConvert\0"
             VALUE "ProductVersion", "{pkg_version}\0"
