@@ -14,10 +14,12 @@ use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, TryRecvError};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
-const AUTO_CLOSE_DELAY: Duration = Duration::from_millis(800);
 const REPAINT_POLL_INTERVAL: Duration = Duration::from_millis(50);
+const PROGRESS_WINDOW_WIDTH: f32 = 420.0;
+const PROGRESS_WINDOW_HEIGHT: f32 = 164.0;
+const PROGRESS_WINDOW_ERROR_HEIGHT: f32 = 236.0;
 
 /// Progress updates streamed from the background conversion coordinator into the taskbar window.
 #[derive(Debug, Clone)]
@@ -46,9 +48,10 @@ pub enum ProgressMessage {
     },
 }
 
-/// Opens the compact taskbar progress window until conversion finishes or the user closes it.
+/// Opens the compact progress window until the user closes it.
 pub fn run_progress_window(
     title: String,
+    initial_messages: Vec<ProgressMessage>,
     rx: Receiver<ProgressMessage>,
     cancel: Arc<AtomicBool>,
 ) -> Result<(), String> {
@@ -58,8 +61,8 @@ pub fn run_progress_window(
 
     let mut viewport = egui::ViewportBuilder::default()
         .with_title(title.clone())
-        .with_inner_size([420.0, 200.0])
-        .with_min_inner_size([360.0, 180.0]);
+        .with_inner_size([PROGRESS_WINDOW_WIDTH, PROGRESS_WINDOW_HEIGHT])
+        .with_min_inner_size([360.0, 160.0]);
     if let Some(icon) = load_window_icon() {
         viewport = viewport.with_icon(Arc::new(icon));
     }
@@ -76,7 +79,11 @@ pub fn run_progress_window(
         options,
         Box::new(move |cc| {
             theme::install(&cc.egui_ctx, config.theme);
-            Ok(Box::new(ProgressApp::new(catalog, rx, cancel)))
+            let mut app = ProgressApp::new(catalog, rx, cancel);
+            for msg in initial_messages {
+                app.apply_message(msg);
+            }
+            Ok(Box::new(app))
         }),
     )
     .map_err(|e| format!("failed to open progress window: {e}"))
@@ -97,8 +104,8 @@ struct ProgressApp {
     last_output: Option<PathBuf>,
     errors: Vec<String>,
     done: bool,
-    done_at: Option<Instant>,
     cancel_requested: bool,
+    expanded_for_errors: bool,
 }
 
 impl ProgressApp {
@@ -122,8 +129,8 @@ impl ProgressApp {
             last_output: None,
             errors: Vec::new(),
             done: false,
-            done_at: None,
             cancel_requested: false,
+            expanded_for_errors: false,
         }
     }
 
@@ -135,7 +142,6 @@ impl ProgressApp {
                 Err(TryRecvError::Disconnected) => {
                     if !self.done {
                         self.done = true;
-                        self.done_at = Some(Instant::now());
                         let completed = self.completed_indices.len();
                         if completed < self.total && self.failed == 0 {
                             self.failed = self.total.saturating_sub(completed);
@@ -210,18 +216,11 @@ impl ProgressApp {
                 self.downloading = None;
                 self.current_item = None;
                 self.done = true;
-                self.done_at = Some(Instant::now());
             }
         }
     }
-}
 
-impl eframe::App for ProgressApp {
-    fn clear_color(&self, visuals: &egui::Visuals) -> [f32; 4] {
-        visuals.panel_fill.to_normalized_gamma_f32()
-    }
-
-    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+    fn render_ui(&mut self, ui: &mut egui::Ui) {
         self.drain_messages();
 
         if ui.ctx().input(|i| i.viewport().close_requested()) && !self.done {
@@ -229,17 +228,15 @@ impl eframe::App for ProgressApp {
             self.cancel_requested = true;
         }
 
-        if self.done && self.failed == 0 {
-            if self
-                .done_at
-                .is_some_and(|at| at.elapsed() >= AUTO_CLOSE_DELAY)
-            {
-                ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
-            } else {
-                ui.ctx().request_repaint_after(REPAINT_POLL_INTERVAL);
-            }
-        } else if !self.done {
+        if !self.done {
             ui.ctx().request_repaint_after(REPAINT_POLL_INTERVAL);
+        }
+
+        if !self.errors.is_empty() && !self.expanded_for_errors {
+            self.expanded_for_errors = true;
+            ui.ctx().send_viewport_cmd(egui::ViewportCommand::InnerSize(
+                egui::vec2(PROGRESS_WINDOW_WIDTH, PROGRESS_WINDOW_ERROR_HEIGHT),
+            ));
         }
 
         let pal = theme::palette(ui);
@@ -356,13 +353,12 @@ impl eframe::App for ProgressApp {
                         egui::Layout::right_to_left(egui::Align::Center),
                         |ui| {
                             if self.done {
-                                if self.failed > 0
-                                    && ui
-                                        .add(
-                                            egui::Button::new(self.catalog.t("progress.close"))
-                                                .min_size(egui::vec2(0.0, 28.0)),
-                                        )
-                                        .clicked()
+                                if ui
+                                    .add(
+                                        egui::Button::new(self.catalog.t("progress.close"))
+                                            .min_size(egui::vec2(0.0, 28.0)),
+                                    )
+                                    .clicked()
                                 {
                                     ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
                                 }
@@ -404,6 +400,16 @@ impl eframe::App for ProgressApp {
                     );
                 });
             });
+    }
+}
+
+impl eframe::App for ProgressApp {
+    fn clear_color(&self, visuals: &egui::Visuals) -> [f32; 4] {
+        visuals.panel_fill.to_normalized_gamma_f32()
+    }
+
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        self.render_ui(ui);
     }
 }
 
@@ -559,5 +565,62 @@ mod tests {
         let arg = explorer_select_arg(Path::new(r"out\photo.png")).unwrap();
         let expected_abs = std::path::absolute(Path::new(r"out\photo.png")).unwrap();
         assert_eq!(arg, format!("/select,\"{}\"", expected_abs.to_string_lossy()));
+    }
+
+    #[test]
+    fn progress_window_stays_open_after_successful_completion() {
+        let catalog = LocaleCatalog::resolve(LanguageMode::English, None);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let mut app = ProgressApp::new(catalog, rx, cancel);
+
+        tx.send(ProgressMessage::Total(1)).unwrap();
+        tx.send(ProgressMessage::ItemFinished {
+            index: 0,
+            output: Ok(ConversionOutput::SingleFile(PathBuf::from(
+                r"C:\out\photo.png",
+            ))),
+        })
+        .unwrap();
+        tx.send(ProgressMessage::AllDone {
+            succeeded: 1,
+            failed: 0,
+            last_output: Some(PathBuf::from(r"C:\out\photo.png")),
+        })
+        .unwrap();
+
+        let ctx = egui::Context::default();
+        theme::install(&ctx, qc_core::config::ThemeMode::Dark);
+        let mut content_bottom = 0.0f32;
+        for _ in 0..5 {
+            let raw_input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(PROGRESS_WINDOW_WIDTH, PROGRESS_WINDOW_HEIGHT),
+                )),
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(raw_input, |ui| {
+                app.render_ui(ui);
+                content_bottom = ui.min_rect().bottom();
+            });
+            out.textures_delta.clear();
+            let close_cmds = out
+                .viewport_output
+                .values()
+                .flat_map(|v| v.commands.iter())
+                .filter(|cmd| matches!(cmd, egui::ViewportCommand::Close))
+                .count();
+            assert_eq!(
+                close_cmds, 0,
+                "progress window must not auto-close on successful completion"
+            );
+        }
+        assert!(app.done);
+        assert_eq!(app.failed, 0);
+        assert!(
+            content_bottom <= PROGRESS_WINDOW_HEIGHT,
+            "content overflowed progress window height: {content_bottom} > {PROGRESS_WINDOW_HEIGHT}"
+        );
     }
 }

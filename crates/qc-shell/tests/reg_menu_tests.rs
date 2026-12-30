@@ -2,8 +2,9 @@ use qc_core::config::{AppConfig, LanguageMode};
 use qc_core::format::{Category, Format, MAX_SUBMENU_ITEMS};
 use qc_core::i18n::LocaleCatalog;
 use qc_shell::{
-    RegistryMenuManager, ShellError, APP_USER_MODEL_ID, PRODUCTION_AUMID_SUBKEY,
-    PRODUCTION_ROOT_SUBKEY, VERB_NAME,
+    remove_launch_at_startup_in, set_launch_at_startup_in, RegistryMenuManager, ShellError,
+    APP_USER_MODEL_ID, PRODUCTION_AUMID_SUBKEY, PRODUCTION_ROOT_SUBKEY, STARTUP_VALUE_NAME,
+    VERB_NAME,
 };
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -408,4 +409,38 @@ fn register_with_target_labels_writes_missing_engine_hints_and_clears_on_reregis
         .get_value("MUIVerb")
         .expect("MUIVerb");
     assert_eq!(label_after, "MP3");
+}
+
+#[test]
+fn launch_at_startup_writes_quoted_tray_command_and_cleans_up() {
+    let root = TestRegistryRoot::new();
+    let run_subkey = format!(r"{}\Run", root.subkey);
+    let hkcu = RegKey::predef(HKEY_CURRENT_USER);
+    let exe_path = Path::new(r"C:\Users\Şükrü\QuickConvert\quickconvert.exe");
+
+    // Removing when absent is a clean no-op.
+    remove_launch_at_startup_in(&run_subkey).expect("remove absent startup entry");
+
+    set_launch_at_startup_in(&run_subkey, exe_path, true).expect("enable startup");
+    let key = hkcu
+        .open_subkey_with_flags(&run_subkey, KEY_READ)
+        .expect("open test Run key");
+    let cmd: String = key
+        .get_value(STARTUP_VALUE_NAME)
+        .expect("read startup value");
+    assert_eq!(
+        cmd,
+        r#""C:\Users\Şükrü\QuickConvert\quickconvert.exe" tray"#
+    );
+
+    set_launch_at_startup_in(&run_subkey, exe_path, false).expect("disable startup");
+    assert!(
+        key.get_value::<String, _>(STARTUP_VALUE_NAME).is_err(),
+        "startup value must be deleted when disabled"
+    );
+
+    assert!(matches!(
+        set_launch_at_startup_in(&run_subkey, Path::new(r#"C:\bad"path\qc.exe"#), true),
+        Err(ShellError::InvalidPath(_))
+    ));
 }

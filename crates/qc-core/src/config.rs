@@ -14,9 +14,9 @@ static SAVE_COUNTER: AtomicU64 = AtomicU64::new(0);
 #[serde(rename_all = "snake_case")]
 pub enum VisibilityMode {
     #[default]
+    #[serde(alias = "system_tray")]
     Silent,
     TaskbarProgress,
-    SystemTray,
 }
 
 /// Language preference for UI, context menu labels, and notifications.
@@ -76,7 +76,10 @@ pub struct AppConfig {
     pub language: LanguageMode,
     pub theme: ThemeMode,
     pub visibility: VisibilityMode,
+    pub show_tray_icon: bool,
+    pub launch_at_startup: bool,
     pub notify_on_short_success: bool,
+    pub show_progress_on_short: bool,
     pub recycle_original: bool,
     pub use_ms_office: bool,
     pub show_settings_in_menu: bool,
@@ -92,7 +95,10 @@ impl Default for AppConfig {
             language: LanguageMode::English,
             theme: ThemeMode::System,
             visibility: VisibilityMode::Silent,
+            show_tray_icon: false,
+            launch_at_startup: false,
             notify_on_short_success: false,
+            show_progress_on_short: false,
             recycle_original: false,
             use_ms_office: true,
             show_settings_in_menu: true,
@@ -216,10 +222,13 @@ mod tests {
         assert_eq!(missing.language, LanguageMode::English);
         assert_eq!(missing.theme, ThemeMode::System);
         assert_eq!(missing.visibility, VisibilityMode::Silent);
+        assert!(!missing.show_tray_icon);
+        assert!(!missing.launch_at_startup);
         assert_eq!(missing.quality.image_quality, 90);
         assert_eq!(missing.quality.video_preset, VideoPreset::Balanced);
         assert_eq!(missing.quality.audio_bitrate_kbps, 192);
         assert!(!missing.notify_on_short_success);
+        assert!(!missing.show_progress_on_short);
         assert!(!missing.recycle_original);
         assert!(missing.use_ms_office);
         assert!(missing.show_settings_in_menu);
@@ -245,6 +254,16 @@ mod tests {
         let zero_q = dir.path().join("zero_q.json");
         std::fs::write(&zero_q, r#"{"quality":{"image_quality":0}}"#).unwrap();
         assert_eq!(AppConfig::load_from(&zero_q).quality.image_quality, 1);
+
+        let legacy_tray = dir.path().join("legacy_tray.json");
+        std::fs::write(
+            &legacy_tray,
+            r#"{"visibility":"system_tray","recycle_original":true}"#,
+        )
+        .unwrap();
+        let migrated = AppConfig::load_from(&legacy_tray);
+        assert_eq!(migrated.visibility, VisibilityMode::Silent);
+        assert!(migrated.recycle_original);
     }
 
     #[test]

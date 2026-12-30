@@ -1,6 +1,7 @@
 use crate::theme::{self, StatusDotKind};
 use crate::{
     format_target_menu_label, sync_context_menu_if_registered, sync_context_menu_registry,
+    sync_tray_and_startup,
 };
 use eframe::egui;
 use qc_core::config::{AppConfig, LanguageMode, ThemeMode, VideoPreset, VisibilityMode};
@@ -10,9 +11,9 @@ use qc_core::format::{
 };
 use qc_core::i18n::LocaleCatalog;
 use qc_engines::{
-    check_for_update, download_and_apply_update, EngineManager, EngineRouter, EngineStatus,
-    ExternalDownloadState, InstalledOffice, OfficeDetector, ReleaseUpdate, UpdateCheckResult,
-    UpdateLaunchKind, DEFAULT_RELEASES_API_URL,
+    check_for_update, download_and_apply_update, EngineManager, EngineRouter, EngineSpec,
+    EngineStatus, ExternalDownloadState, InstalledOffice, OfficeDetector, ReleaseUpdate,
+    UpdateCheckResult, UpdateLaunchKind, DEFAULT_RELEASES_API_URL,
 };
 use qc_shell::RegistryMenuManager;
 use std::collections::{BTreeSet, HashMap};
@@ -21,12 +22,16 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+use windows_sys::Win32::System::Diagnostics::Debug::MessageBeep;
+use windows_sys::Win32::UI::WindowsAndMessaging::MB_OK;
 
 const EMBEDDED_ICO: &[u8] = include_bytes!("../assets/quickconvert.ico");
 const STATUS_INFO_TTL: Duration = Duration::from_secs(4);
 const STATUS_ERROR_TTL: Duration = Duration::from_secs(5);
 const EXTERNAL_POLL_ACTIVE_INTERVAL: Duration = Duration::from_millis(150);
 const EXTERNAL_POLL_IDLE_INTERVAL: Duration = Duration::from_millis(400);
+const MODAL_FLASH_STEP_MS: u128 = 70;
+const MODAL_FLASH_STEPS: u128 = 4;
 
 /// Returns the maximum number of format target entries allowed in the context submenu
 /// while respecting Windows Explorer's 16-item cap.
@@ -191,6 +196,9 @@ struct SettingsApp {
     external_downloads: HashMap<EngineId, ExternalDownloadState>,
     last_external_poll: Instant,
     update_state: UpdateState,
+    inspected_engine_source: Option<EngineSpec>,
+    copied_source_url_until: Option<Instant>,
+    source_modal_flash_started: Option<Instant>,
     status_message: Option<StatusBanner>,
 }
 
@@ -219,6 +227,9 @@ impl SettingsApp {
             external_downloads,
             last_external_poll: Instant::now(),
             update_state: UpdateState::Idle,
+            inspected_engine_source: None,
+            copied_source_url_until: None,
+            source_modal_flash_started: None,
             status_message: None,
         }
     }
@@ -614,6 +625,10 @@ impl SettingsApp {
             return;
         }
 
+        if !self.config.show_tray_icon {
+            self.config.launch_at_startup = false;
+        }
+
         let new_catalog = LocaleCatalog::resolve(self.config.language, self.os_locale.as_deref());
         if let Err(err) = self.config.save_to(&self.config_path) {
             self.set_status(format!("Save failed: {err}"), true);
@@ -626,6 +641,11 @@ impl SettingsApp {
             Arc::clone(&self.engine_manager),
         ) {
             self.set_status(format!("Saved config, registry update failed: {err}"), true);
+            return;
+        }
+
+        if let Err(err) = sync_tray_and_startup(&self.config) {
+            self.set_status(format!("Saved config, tray/startup update failed: {err}"), true);
             return;
         }
 
@@ -731,25 +751,55 @@ impl SettingsApp {
                 VisibilityMode::Silent,
                 self.catalog.t("settings.general.vis.silent"),
             );
+            ui.indent("vis_silent_short_indent", |ui| {
+                ui.add_enabled(
+                    self.config.visibility == VisibilityMode::Silent,
+                    egui::Checkbox::new(
+                        &mut self.config.notify_on_short_success,
+                        self.catalog.t("settings.general.notify_short"),
+                    ),
+                );
+            });
+            ui.add_space(2.0);
             ui.radio_value(
                 &mut self.config.visibility,
                 VisibilityMode::TaskbarProgress,
                 self.catalog.t("settings.general.vis.taskbar"),
             );
-            ui.radio_value(
-                &mut self.config.visibility,
-                VisibilityMode::SystemTray,
-                self.catalog.t("settings.general.vis.tray"),
-            );
+            ui.indent("vis_progress_short_indent", |ui| {
+                ui.add_enabled(
+                    self.config.visibility == VisibilityMode::TaskbarProgress,
+                    egui::Checkbox::new(
+                        &mut self.config.show_progress_on_short,
+                        self.catalog.t("settings.general.progress_short"),
+                    ),
+                );
+            });
 
             theme::subtle_divider(ui);
 
-            ui.checkbox(
-                &mut self.config.notify_on_short_success,
-                self.catalog.t("settings.general.notify_short"),
-            );
+            if ui
+                .checkbox(
+                    &mut self.config.show_tray_icon,
+                    self.catalog.t("settings.general.show_tray_icon"),
+                )
+                .changed()
+                && !self.config.show_tray_icon
+            {
+                self.config.launch_at_startup = false;
+            }
+            ui.indent("tray_startup_indent", |ui| {
+                ui.add_enabled(
+                    self.config.show_tray_icon,
+                    egui::Checkbox::new(
+                        &mut self.config.launch_at_startup,
+                        self.catalog.t("settings.general.launch_at_startup"),
+                    ),
+                );
+            });
 
-            ui.add_space(4.0);
+            theme::subtle_divider(ui);
+
             ui.checkbox(
                 &mut self.config.recycle_original,
                 self.catalog.t("settings.general.recycle_original"),
@@ -1296,6 +1346,7 @@ impl SettingsApp {
         let mut download_req: Option<EngineId> = None;
         let mut remove_req: Option<EngineId> = None;
         let mut cancel_external_req: Option<EngineId> = None;
+        let mut inspect_source_req: Option<EngineSpec> = None;
         let ctx = ui.ctx().clone();
 
         for status in &self.engine_statuses {
@@ -1371,11 +1422,31 @@ impl SettingsApp {
                             } else {
                                 pal.text_secondary
                             };
-                            ui.label(
-                                egui::RichText::new(state_text)
-                                    .small()
-                                    .color(state_color),
-                            );
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label(
+                                    egui::RichText::new(state_text)
+                                        .small()
+                                        .color(state_color),
+                                );
+                                let source_btn = ui
+                                    .add(
+                                        egui::Button::new(
+                                            egui::RichText::new(
+                                                self.catalog.t("settings.engines.source"),
+                                            )
+                                            .small()
+                                            .color(pal.accent_text),
+                                        )
+                                        .fill(pal.accent_soft)
+                                        .stroke(egui::Stroke::new(1.0, pal.accent_soft_border))
+                                        .corner_radius(egui::CornerRadius::same(4))
+                                        .min_size(egui::vec2(0.0, 20.0)),
+                                    )
+                                    .on_hover_text(&status.spec.url);
+                                if source_btn.clicked() {
+                                    inspect_source_req = Some(status.spec.clone());
+                                }
+                            });
                         },
                     );
 
@@ -1425,6 +1496,11 @@ impl SettingsApp {
             ui.add_space(6.0);
         }
 
+        if let Some(spec) = inspect_source_req {
+            self.inspected_engine_source = Some(spec);
+            self.copied_source_url_until = None;
+            self.source_modal_flash_started = None;
+        }
         if let Some(engine_id) = download_req {
             self.start_download(engine_id, ctx);
         }
@@ -1448,6 +1524,274 @@ impl SettingsApp {
                     self.set_status(format!("Remove failed: {err}"), true);
                 }
             }
+        }
+    }
+
+    fn render_engine_source_modal(&mut self, ctx: &egui::Context) {
+        let Some(spec) = self.inspected_engine_source.clone() else {
+            return;
+        };
+
+        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            self.inspected_engine_source = None;
+            self.copied_source_url_until = None;
+            self.source_modal_flash_started = None;
+            return;
+        }
+
+        let now = Instant::now();
+        let show_copied = match self.copied_source_url_until {
+            Some(until) if now < until => {
+                ctx.request_repaint_after(until.saturating_duration_since(now));
+                true
+            }
+            Some(_) => {
+                self.copied_source_url_until = None;
+                false
+            }
+            None => false,
+        };
+
+        // Full-window modal backdrop on Order::Middle blocks interaction with the main window.
+        let screen_rect = ctx.content_rect();
+        let dark_mode = ctx.global_style().visuals.dark_mode;
+        let pal = theme::Palette::for_dark_mode(dark_mode);
+        let scrim = egui::Color32::from_black_alpha(if dark_mode { 115 } else { 60 });
+        let mut clicked_outside = false;
+        egui::Area::new(egui::Id::unique("engine_source_backdrop"))
+            .order(egui::Order::Middle)
+            .fixed_pos(screen_rect.min)
+            .show(ctx, |ui| {
+                let resp = ui.allocate_response(screen_rect.size(), egui::Sense::click_and_drag());
+                ui.painter().rect_filled(screen_rect, 0.0, scrim);
+                if resp.hovered() && ctx.input(|i| i.pointer.any_pressed()) {
+                    clicked_outside = true;
+                }
+            });
+
+        if clicked_outside {
+            self.source_modal_flash_started = Some(now);
+            play_modal_attention_beep();
+        }
+
+        let flash_on = match modal_flash_phase(self.source_modal_flash_started, now) {
+            Some(on) => {
+                ctx.request_repaint_after(Duration::from_millis(20));
+                on
+            }
+            None => {
+                self.source_modal_flash_started = None;
+                false
+            }
+        };
+
+        let base_frame = egui::Frame::window(&ctx.global_style()).inner_margin(0);
+        let window_frame = if flash_on {
+            base_frame.stroke(egui::Stroke::new(1.5, pal.accent))
+        } else {
+            base_frame
+        };
+
+        let mut close_clicked = false;
+        let mut copy_clicked = false;
+        let modal_w = (screen_rect.width() - 48.0).clamp(320.0, 480.0);
+        let title = format!(
+            "{} — {}",
+            spec.display_name,
+            self.catalog.t("settings.engines.source_title")
+        );
+
+        egui::Window::new(&title)
+            .order(egui::Order::Foreground)
+            .title_bar(false)
+            .frame(window_frame)
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+            .min_width(modal_w)
+            .default_width(modal_w)
+            .max_width(modal_w)
+            .show(ctx, |ui| {
+                let pal = theme::palette(ui);
+                let prev_y_spacing = ui.spacing().item_spacing.y;
+                ui.spacing_mut().item_spacing.y = 0.0;
+
+                // Custom modal header bar so the close button has crisp hover feedback and exact alignment.
+                let header_fill = if flash_on {
+                    pal.control_hover
+                } else {
+                    pal.header_bg
+                };
+                egui::Frame::new()
+                    .fill(header_fill)
+                    .corner_radius(egui::CornerRadius {
+                        nw: 8,
+                        ne: 8,
+                        sw: 0,
+                        se: 0,
+                    })
+                    .inner_margin(egui::Margin::symmetric(14, 9))
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                egui::RichText::new(&title)
+                                    .size(14.5)
+                                    .strong()
+                                    .color(pal.text_primary),
+                            );
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    let (btn_rect, btn_resp) = ui.allocate_exact_size(
+                                        egui::vec2(24.0, 24.0),
+                                        egui::Sense::click(),
+                                    );
+                                    let btn_resp =
+                                        btn_resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+                                    let hovered = btn_resp.hovered();
+                                    let pressed = btn_resp.is_pointer_button_down_on();
+                                    let painter = ui.painter();
+                                    if hovered || pressed {
+                                        painter.rect(
+                                            btn_rect,
+                                            egui::CornerRadius::same(5),
+                                            pal.error_bg,
+                                            egui::Stroke::new(1.0, pal.error_border),
+                                            egui::StrokeKind::Inside,
+                                        );
+                                    }
+                                    let x_rect = btn_rect.shrink(7.0);
+                                    let x_stroke = if hovered || pressed {
+                                        egui::Stroke::new(1.6, pal.error)
+                                    } else {
+                                        egui::Stroke::new(1.3, pal.text_secondary)
+                                    };
+                                    painter.line_segment(
+                                        [x_rect.left_top(), x_rect.right_bottom()],
+                                        x_stroke,
+                                    );
+                                    painter.line_segment(
+                                        [x_rect.right_top(), x_rect.left_bottom()],
+                                        x_stroke,
+                                    );
+                                    if btn_resp.clicked() {
+                                        close_clicked = true;
+                                    }
+                                },
+                            );
+                        });
+                    });
+
+                let (div_rect, _) = ui.allocate_exact_size(
+                    egui::vec2(ui.available_width(), 1.0),
+                    egui::Sense::hover(),
+                );
+                ui.painter().line_segment(
+                    [div_rect.left_center(), div_rect.right_center()],
+                    egui::Stroke::new(1.0, if flash_on { pal.accent } else { pal.divider }),
+                );
+
+                egui::Frame::new()
+                    .inner_margin(egui::Margin::symmetric(14, 12))
+                    .show(ui, |ui| {
+                        ui.spacing_mut().item_spacing.y = prev_y_spacing;
+                        ui.set_width(ui.available_width());
+
+                        ui.label(
+                            egui::RichText::new(self.catalog.t("settings.engines.source_url"))
+                                .small()
+                                .strong()
+                                .color(pal.text_primary),
+                        );
+                        ui.add_space(3.0);
+                        egui::Frame::new()
+                            .fill(pal.shell_bg)
+                            .stroke(egui::Stroke::new(1.0, pal.border))
+                            .corner_radius(egui::CornerRadius::same(6))
+                            .inner_margin(egui::Margin::symmetric(8, 6))
+                            .show(ui, |ui| {
+                                ui.set_width(ui.available_width());
+                                ui.add(
+                                    egui::Label::new(
+                                        egui::RichText::new(&spec.url)
+                                            .monospace()
+                                            .size(11.5)
+                                            .color(pal.text_primary),
+                                    )
+                                    .wrap()
+                                    .selectable(true),
+                                );
+                            });
+
+                        ui.add_space(8.0);
+                        ui.label(
+                            egui::RichText::new(self.catalog.t("settings.engines.source_sha256"))
+                                .small()
+                                .strong()
+                                .color(pal.text_primary),
+                        );
+                        ui.add_space(3.0);
+                        egui::Frame::new()
+                            .fill(pal.shell_bg)
+                            .stroke(egui::Stroke::new(1.0, pal.border))
+                            .corner_radius(egui::CornerRadius::same(6))
+                            .inner_margin(egui::Margin::symmetric(8, 6))
+                            .show(ui, |ui| {
+                                ui.set_width(ui.available_width());
+                                ui.add(
+                                    egui::Label::new(
+                                        egui::RichText::new(&spec.sha256)
+                                            .monospace()
+                                            .size(11.5)
+                                            .color(pal.text_secondary),
+                                    )
+                                    .wrap()
+                                    .selectable(true),
+                                );
+                            });
+
+                        ui.add_space(10.0);
+                        ui.horizontal(|ui| {
+                            if ui
+                                .button(self.catalog.t("settings.engines.open_in_browser"))
+                                .clicked()
+                            {
+                                ui.ctx().open_url(egui::OpenUrl::new_tab(&spec.url));
+                            }
+                            if ui
+                                .button(self.catalog.t("settings.engines.copy_link"))
+                                .clicked()
+                            {
+                                ui.ctx().copy_text(spec.url.clone());
+                                copy_clicked = true;
+                            }
+                            if show_copied {
+                                ui.label(
+                                    egui::RichText::new(self.catalog.t("settings.engines.copied"))
+                                        .small()
+                                        .color(pal.accent_text),
+                                );
+                            }
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    if ui.button(self.catalog.t("settings.close")).clicked() {
+                                        close_clicked = true;
+                                    }
+                                },
+                            );
+                        });
+                    });
+            });
+
+        if copy_clicked {
+            self.copied_source_url_until = Some(Instant::now() + Duration::from_secs(2));
+        }
+        if close_clicked {
+            self.inspected_engine_source = None;
+            self.copied_source_url_until = None;
+            self.source_modal_flash_started = None;
         }
     }
 
@@ -1577,6 +1921,8 @@ impl eframe::App for SettingsApp {
                         SettingsTab::Engines => self.render_engines_tab(ui),
                     });
             });
+
+        self.render_engine_source_modal(ui.ctx());
     }
 }
 
@@ -1598,6 +1944,24 @@ fn engine_description_key(id: EngineId) -> Option<&'static str> {
         EngineId::PdfRenderer => Some("settings.engines.desc.pdf_renderer"),
         EngineId::ImageMagick => Some("settings.engines.desc.imagemagick"),
         EngineId::Builtin | EngineId::MsOffice => None,
+    }
+}
+
+fn modal_flash_phase(started: Option<Instant>, now: Instant) -> Option<bool> {
+    let started = started?;
+    let elapsed_ms = now.saturating_duration_since(started).as_millis();
+    let step = elapsed_ms / MODAL_FLASH_STEP_MS;
+    if step >= MODAL_FLASH_STEPS {
+        None
+    } else {
+        Some(step.is_multiple_of(2))
+    }
+}
+
+fn play_modal_attention_beep() {
+    // SAFETY: `MessageBeep` takes a Win32 alert sound constant and requires no pointers.
+    unsafe {
+        MessageBeep(MB_OK);
     }
 }
 
@@ -1691,6 +2055,9 @@ mod tests {
             external_downloads: HashMap::new(),
             last_external_poll: Instant::now(),
             update_state: UpdateState::Idle,
+            inspected_engine_source: None,
+            copied_source_url_until: None,
+            source_modal_flash_started: None,
             status_message: None,
         };
 
@@ -1757,6 +2124,9 @@ mod tests {
             external_downloads: HashMap::new(),
             last_external_poll: Instant::now(),
             update_state: UpdateState::Idle,
+            inspected_engine_source: None,
+            copied_source_url_until: None,
+            source_modal_flash_started: None,
             status_message: Some(StatusBanner {
                 text: "FFmpeg: checksum mismatch: expected 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef, got fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210".to_string(),
                 is_error: true,
@@ -1817,6 +2187,9 @@ mod tests {
             external_downloads: HashMap::new(),
             last_external_poll: Instant::now(),
             update_state: UpdateState::Idle,
+            inspected_engine_source: None,
+            copied_source_url_until: None,
+            source_modal_flash_started: None,
             status_message: None,
         };
 
@@ -1911,6 +2284,9 @@ mod tests {
             external_downloads: HashMap::new(),
             last_external_poll: Instant::now(),
             update_state: UpdateState::Idle,
+            inspected_engine_source: None,
+            copied_source_url_until: None,
+            source_modal_flash_started: None,
             status_message: None,
         };
 
@@ -1948,6 +2324,9 @@ mod tests {
             external_downloads: HashMap::new(),
             last_external_poll: Instant::now(),
             update_state: UpdateState::Idle,
+            inspected_engine_source: None,
+            copied_source_url_until: None,
+            source_modal_flash_started: None,
             status_message: None,
         };
 
@@ -2039,6 +2418,9 @@ mod tests {
             external_downloads,
             last_external_poll: Instant::now(),
             update_state: UpdateState::Idle,
+            inspected_engine_source: None,
+            copied_source_url_until: None,
+            source_modal_flash_started: None,
             status_message: None,
         };
 
@@ -2112,6 +2494,9 @@ mod tests {
                 external_downloads: HashMap::new(),
                 last_external_poll: Instant::now(),
                 update_state: UpdateState::UpToDate,
+                inspected_engine_source: None,
+                copied_source_url_until: None,
+                source_modal_flash_started: None,
                 status_message: None,
             };
 
@@ -2144,9 +2529,34 @@ mod tests {
                             SettingsTab::Quality => app.render_quality_tab(ui),
                             SettingsTab::Engines => app.render_engines_tab(ui),
                         });
+                    app.inspected_engine_source = statuses.first().map(|s| s.spec.clone());
+                    app.render_engine_source_modal(ui.ctx());
                 });
                 out.textures_delta.clear();
             }
         }
+    }
+
+    #[test]
+    fn modal_flash_phase_blinks_twice_then_stops() {
+        let t0 = Instant::now();
+        assert_eq!(modal_flash_phase(None, t0), None);
+        assert_eq!(modal_flash_phase(Some(t0), t0), Some(true));
+        assert_eq!(
+            modal_flash_phase(Some(t0), t0 + Duration::from_millis(70)),
+            Some(false)
+        );
+        assert_eq!(
+            modal_flash_phase(Some(t0), t0 + Duration::from_millis(140)),
+            Some(true)
+        );
+        assert_eq!(
+            modal_flash_phase(Some(t0), t0 + Duration::from_millis(210)),
+            Some(false)
+        );
+        assert_eq!(
+            modal_flash_phase(Some(t0), t0 + Duration::from_millis(280)),
+            None
+        );
     }
 }

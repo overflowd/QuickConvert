@@ -1,6 +1,6 @@
 //! Windows toast notifications (WinRT `ToastNotificationManager`) with visibility-aware
 //! policy gating, in-place data-bound progress updates, embedded app icon support, and an
-//! optional `SystemTray` controller (`tray-icon`).
+//! optional persistent system tray host (`tray-icon`).
 
 use qc_core::config::VisibilityMode;
 use qc_core::i18n::LocaleCatalog;
@@ -8,12 +8,23 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 use tray_icon::menu::{Menu, MenuEvent, MenuId, MenuItem};
-use tray_icon::{Icon, TrayIcon, TrayIconBuilder};
+use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
 use windows::core::{h, HSTRING};
 use windows::Data::Xml::Dom::XmlDocument;
 use windows::Foundation::Collections::StringMap;
 use windows::UI::Notifications::{
     NotificationData, NotificationUpdateResult, ToastNotification, ToastNotificationManager,
+};
+use windows_sys::Win32::Foundation::{
+    CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HANDLE, WAIT_OBJECT_0,
+};
+use windows_sys::Win32::System::Threading::{
+    CreateEventW, CreateMutexW, OpenEventW, ReleaseMutex, ResetEvent, SetEvent,
+    WaitForSingleObject, EVENT_MODIFY_STATE, INFINITE,
+};
+use windows_sys::Win32::UI::WindowsAndMessaging::{
+    DispatchMessageW, MsgWaitForMultipleObjects, PeekMessageW, TranslateMessage, MSG, PM_REMOVE,
+    QS_ALLINPUT, WM_QUIT,
 };
 
 /// Minimum elapsed time (ms) before long-job success toasts emit when short notifications are off.
@@ -38,12 +49,20 @@ const POWERSHELL_APP_ID: &str =
 /// Embedded 256x256 PNG app icon written to disk for AUMID `IconUri` and toast `appLogoOverride`.
 const EMBEDDED_ICON_PNG: &[u8] = include_bytes!("../../../assets/icon.png");
 
+/// Embedded multi-size `.ico` decoded for the Windows system tray icon.
+const EMBEDDED_TRAY_ICO: &[u8] = include_bytes!("../../qc-app/assets/quickconvert.ico");
+
 const PROGRESS_TOAST_TAG: &str = "qc-progress";
 const PROGRESS_TOAST_GROUP: &str = "qc-group";
 
 const TRAY_TOOLTIP_DEFAULT: &str = "QuickConvert";
 const MENU_ID_SETTINGS: &str = "qc.tray.settings";
 const MENU_ID_QUIT: &str = "qc.tray.quit";
+const TRAY_HOST_MUTEX_NAME: &str = "Local\\QuickConvert.TrayHost.Mutex";
+const TRAY_HOST_STOP_EVENT_NAME: &str = "Local\\QuickConvert.TrayHost.StopEvent";
+const SETTINGS_CLICK_DEBOUNCE: Duration = Duration::from_millis(500);
+const STOP_WAIT_TIMEOUT: Duration = Duration::from_millis(1_000);
+const STOP_POLL_INTERVAL: Duration = Duration::from_millis(20);
 
 /// Semantic category for a toast notification.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -71,19 +90,14 @@ impl NotificationPolicy {
     pub fn should_emit(&self, kind: ToastKind, elapsed_ms: u64) -> bool {
         match kind {
             ToastKind::Error => true,
-            ToastKind::Info => matches!(
-                self.visibility,
-                VisibilityMode::Silent | VisibilityMode::SystemTray
-            ),
+            ToastKind::Info => matches!(self.visibility, VisibilityMode::Silent),
             ToastKind::Progress { .. } => {
-                matches!(
-                    self.visibility,
-                    VisibilityMode::Silent | VisibilityMode::SystemTray
-                ) && elapsed_ms >= PROGRESS_TOAST_THRESHOLD_MS
+                matches!(self.visibility, VisibilityMode::Silent)
+                    && elapsed_ms >= PROGRESS_TOAST_THRESHOLD_MS
             }
             ToastKind::Success => match self.visibility {
                 VisibilityMode::TaskbarProgress => false,
-                VisibilityMode::Silent | VisibilityMode::SystemTray => {
+                VisibilityMode::Silent => {
                     self.notify_on_short_success || elapsed_ms >= SHORT_JOB_THRESHOLD_MS
                 }
             },
@@ -532,21 +546,15 @@ struct TrayInner {
     quit_id: MenuId,
 }
 
-/// Optional system tray handle. Allocates zero OS resources outside [`VisibilityMode::SystemTray`].
+/// Persistent system tray icon handle.
 pub struct TrayHandle {
     inner: Option<TrayInner>,
 }
 
 impl TrayHandle {
-    /// Creates a tray icon only when `visibility == VisibilityMode::SystemTray`.
-    ///
-    /// In [`VisibilityMode::Silent`] and [`VisibilityMode::TaskbarProgress`], no OS tray icon or
-    /// menu is allocated. In [`VisibilityMode::SystemTray`], any OS creation failure degrades
-    /// safely to an inactive handle.
-    pub fn create_if_enabled(visibility: VisibilityMode, catalog: &LocaleCatalog) -> Self {
-        if visibility != VisibilityMode::SystemTray {
-            return Self { inner: None };
-        }
+    /// Creates a system tray icon with right-click menu (`Settings...`, `Quit`) and
+    /// left-click open-settings support. Any OS creation failure degrades safely to inactive.
+    pub fn create(catalog: &LocaleCatalog) -> Self {
         Self {
             inner: build_tray_inner(catalog),
         }
@@ -564,7 +572,7 @@ impl TrayHandle {
         }
     }
 
-    /// Non-blocking poll for tray menu actions.
+    /// Non-blocking poll for tray menu and left-click actions.
     pub fn try_recv_action(&self) -> Option<TrayAction> {
         let inner = self.inner.as_ref()?;
         while let Ok(event) = MenuEvent::receiver().try_recv() {
@@ -575,8 +583,164 @@ impl TrayHandle {
                 return Some(TrayAction::Quit);
             }
         }
+        while let Ok(event) = TrayIconEvent::receiver().try_recv() {
+            if matches!(
+                event,
+                TrayIconEvent::Click {
+                    button: MouseButton::Left,
+                    button_state: MouseButtonState::Up,
+                    ..
+                }
+            ) {
+                return Some(TrayAction::OpenSettings);
+            }
+        }
         None
     }
+}
+
+struct TrayHostGuard {
+    mutex: HANDLE,
+    stop_event: HANDLE,
+}
+
+impl Drop for TrayHostGuard {
+    fn drop(&mut self) {
+        // SAFETY: Both handles are owned by this guard and closed once on drop.
+        unsafe {
+            CloseHandle(self.stop_event);
+            ReleaseMutex(self.mutex);
+            CloseHandle(self.mutex);
+        }
+    }
+}
+
+fn encode_wide_nul(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+fn acquire_tray_host_guard(mutex_name: &str, stop_event_name: &str) -> Option<TrayHostGuard> {
+    let mutex_w = encode_wide_nul(mutex_name);
+    // SAFETY: `mutex_w` is NUL-terminated UTF-16.
+    let mutex = unsafe { CreateMutexW(std::ptr::null(), 1, mutex_w.as_ptr()) };
+    if mutex.is_null() {
+        return None;
+    }
+    // SAFETY: `GetLastError` inspects the immediately preceding `CreateMutexW` status.
+    if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
+        unsafe {
+            CloseHandle(mutex);
+        }
+        return None;
+    }
+
+    let event_w = encode_wide_nul(stop_event_name);
+    // SAFETY: `event_w` is NUL-terminated UTF-16; auto-reset event starts non-signaled.
+    let stop_event = unsafe { CreateEventW(std::ptr::null(), 0, 0, event_w.as_ptr()) };
+    if stop_event.is_null() {
+        unsafe {
+            ReleaseMutex(mutex);
+            CloseHandle(mutex);
+        }
+        return None;
+    }
+    // SAFETY: `stop_event` is a valid event handle created above.
+    unsafe {
+        ResetEvent(stop_event);
+    }
+
+    Some(TrayHostGuard { mutex, stop_event })
+}
+
+fn stop_tray_host_named(stop_event_name: &str) -> bool {
+    let event_w = encode_wide_nul(stop_event_name);
+    // SAFETY: `event_w` is NUL-terminated UTF-16.
+    let handle = unsafe { OpenEventW(EVENT_MODIFY_STATE, 0, event_w.as_ptr()) };
+    if handle.is_null() {
+        return false;
+    }
+    // SAFETY: `handle` was opened with `EVENT_MODIFY_STATE`.
+    unsafe {
+        SetEvent(handle);
+        CloseHandle(handle);
+    }
+
+    let deadline = Instant::now() + STOP_WAIT_TIMEOUT;
+    while Instant::now() < deadline {
+        // SAFETY: `event_w` is NUL-terminated UTF-16.
+        let probe = unsafe { OpenEventW(EVENT_MODIFY_STATE, 0, event_w.as_ptr()) };
+        if probe.is_null() {
+            break;
+        }
+        // SAFETY: `probe` is a valid handle returned by `OpenEventW`.
+        unsafe {
+            CloseHandle(probe);
+        }
+        std::thread::sleep(STOP_POLL_INTERVAL);
+    }
+    true
+}
+
+/// Runs the single-instance persistent system tray host until stopped or the user clicks Quit.
+///
+/// Returns `false` if another tray host is already running or if tray creation fails.
+pub fn run_tray_host(catalog: &LocaleCatalog, mut on_open_settings: impl FnMut()) -> bool {
+    let Some(guard) = acquire_tray_host_guard(TRAY_HOST_MUTEX_NAME, TRAY_HOST_STOP_EVENT_NAME)
+    else {
+        return false;
+    };
+    let tray = TrayHandle::create(catalog);
+    if !tray.is_active() {
+        return false;
+    }
+
+    let mut last_open_settings: Option<Instant> = None;
+    loop {
+        // SAFETY: Stack-allocated `MSG` drains queued Win32 messages for the tray icon window.
+        unsafe {
+            let mut msg: MSG = std::mem::zeroed();
+            while PeekMessageW(&mut msg, std::ptr::null_mut(), 0, 0, PM_REMOVE) != 0 {
+                if msg.message == WM_QUIT {
+                    return true;
+                }
+                TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+        }
+
+        while let Some(action) = tray.try_recv_action() {
+            match action {
+                TrayAction::Quit => return true,
+                TrayAction::OpenSettings => {
+                    let now = Instant::now();
+                    let allow = last_open_settings
+                        .is_none_or(|prev| now.duration_since(prev) >= SETTINGS_CLICK_DEBOUNCE);
+                    if allow {
+                        last_open_settings = Some(now);
+                        on_open_settings();
+                    }
+                }
+            }
+        }
+
+        // SAFETY: `guard.stop_event` is a valid Win32 event handle owned by `guard`.
+        if unsafe { WaitForSingleObject(guard.stop_event, 0) } == WAIT_OBJECT_0 {
+            return true;
+        }
+
+        // SAFETY: Sleeps with 0% CPU until either `stop_event` is signaled or a Win32 message arrives.
+        let wait_res = unsafe {
+            MsgWaitForMultipleObjects(1, &guard.stop_event, 0, INFINITE, QS_ALLINPUT)
+        };
+        if wait_res == WAIT_OBJECT_0 {
+            return true;
+        }
+    }
+}
+
+/// Signals any running QuickConvert persistent tray host to exit cleanly and waits briefly for exit.
+pub fn stop_tray_host() -> bool {
+    stop_tray_host_named(TRAY_HOST_STOP_EVENT_NAME)
 }
 
 fn build_tray_inner(catalog: &LocaleCatalog) -> Option<TrayInner> {
@@ -589,11 +753,12 @@ fn build_tray_inner(catalog: &LocaleCatalog) -> Option<TrayInner> {
     let menu = Menu::new();
     menu.append_items(&[&settings_item, &quit_item]).ok()?;
 
-    let (rgba, width, height) = embedded_tray_icon_rgba();
+    let (rgba, width, height) = decode_embedded_tray_ico().unwrap_or_else(embedded_tray_icon_rgba);
     let icon = Icon::from_rgba(rgba, width, height).ok()?;
 
     let tray = TrayIconBuilder::new()
         .with_menu(Box::new(menu))
+        .with_menu_on_left_click(false)
         .with_tooltip(TRAY_TOOLTIP_DEFAULT)
         .with_icon(icon)
         .build()
@@ -604,6 +769,47 @@ fn build_tray_inner(catalog: &LocaleCatalog) -> Option<TrayInner> {
         settings_id,
         quit_id,
     })
+}
+
+/// Decodes the 32x32 (or first 32-bit BGRA DIB) entry from `quickconvert.ico`.
+fn decode_embedded_tray_ico() -> Option<(Vec<u8>, u32, u32)> {
+    if EMBEDDED_TRAY_ICO.len() < 6 {
+        return None;
+    }
+    let count = u16::from_le_bytes([EMBEDDED_TRAY_ICO[4], EMBEDDED_TRAY_ICO[5]]) as usize;
+    if EMBEDDED_TRAY_ICO.len() < 6 + count * 16 {
+        return None;
+    }
+
+    for i in 0..count {
+        let entry = &EMBEDDED_TRAY_ICO[6 + i * 16..6 + (i + 1) * 16];
+        let w = if entry[0] == 0 { 256usize } else { entry[0] as usize };
+        let h = if entry[1] == 0 { 256usize } else { entry[1] as usize };
+        let bytes_in_res = u32::from_le_bytes(entry[8..12].try_into().ok()?) as usize;
+        let offset = u32::from_le_bytes(entry[12..16].try_into().ok()?) as usize;
+        let end = offset.checked_add(bytes_in_res)?;
+        let payload = EMBEDDED_TRAY_ICO.get(offset..end)?;
+
+        if payload.len() >= 40
+            && u32::from_le_bytes(payload[0..4].try_into().ok()?) == 40
+            && u16::from_le_bytes(payload[14..16].try_into().ok()?) == 32
+        {
+            let pixel_bytes = w * h * 4;
+            let pixels = payload.get(40..40 + pixel_bytes)?;
+            let mut rgba = Vec::with_capacity(pixel_bytes);
+            for y in (0..h).rev() {
+                let row = &pixels[y * w * 4..(y + 1) * w * 4];
+                for px in row.as_chunks::<4>().0 {
+                    rgba.push(px[2]);
+                    rgba.push(px[1]);
+                    rgba.push(px[0]);
+                    rgba.push(px[3]);
+                }
+            }
+            return Some((rgba, w as u32, h as u32));
+        }
+    }
+    None
 }
 
 fn tray_menu_labels(catalog: &LocaleCatalog) -> (String, String) {
@@ -705,29 +911,50 @@ mod tests {
         assert!(!taskbar.should_emit(ToastKind::Success, 3_000));
         assert!(!taskbar.should_emit(ToastKind::Info, 3_000));
         assert!(taskbar.should_emit(ToastKind::Error, 100));
-
-        let tray = NotificationPolicy {
-            visibility: VisibilityMode::SystemTray,
-            notify_on_short_success: false,
-        };
-        assert!(!tray.should_emit(ToastKind::Success, 400));
-        assert!(tray.should_emit(ToastKind::Success, 2_000));
-        assert!(tray.should_emit(ToastKind::Info, 0));
-        assert!(tray.should_emit(ToastKind::Error, 0));
     }
 
     #[test]
-    fn tray_handle_is_inactive_in_silent_and_taskbar_modes() {
-        let en = LocaleCatalog::resolve(LanguageMode::English, None);
-        let silent = TrayHandle::create_if_enabled(VisibilityMode::Silent, &en);
-        assert!(!silent.is_active());
-        assert_eq!(silent.try_recv_action(), None);
-        silent.set_tooltip("ignored");
+    fn tray_host_guard_enforces_single_instance_and_stop_signal() {
+        let pid = std::process::id();
+        let mutex_name = format!("Local\\QuickConvert.TestTrayMutex.{pid}");
+        let event_name = format!("Local\\QuickConvert.TestTrayStop.{pid}");
 
-        let taskbar = TrayHandle::create_if_enabled(VisibilityMode::TaskbarProgress, &en);
-        assert!(!taskbar.is_active());
-        assert_eq!(taskbar.try_recv_action(), None);
-        taskbar.set_tooltip("ignored");
+        let guard = acquire_tray_host_guard(&mutex_name, &event_name)
+            .expect("first guard acquisition should succeed");
+        assert!(
+            acquire_tray_host_guard(&mutex_name, &event_name).is_none(),
+            "second guard acquisition must fail while first is alive"
+        );
+
+        let waiter_event = guard.stop_event as usize;
+        let stop_name_clone = event_name.clone();
+        let signaller = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(30));
+            let event_w = encode_wide_nul(&stop_name_clone);
+            unsafe {
+                let h = OpenEventW(EVENT_MODIFY_STATE, 0, event_w.as_ptr());
+                assert!(!h.is_null());
+                SetEvent(h);
+                CloseHandle(h);
+            }
+        });
+
+        let wait_res = unsafe { WaitForSingleObject(waiter_event as HANDLE, 2_000) };
+        assert_eq!(wait_res, WAIT_OBJECT_0);
+        signaller.join().unwrap();
+
+        drop(guard);
+        assert!(
+            !stop_tray_host_named(&event_name),
+            "stop signal should report false once guard is dropped"
+        );
+    }
+
+    #[test]
+    fn embedded_tray_ico_decodes_to_rgba() {
+        let (rgba, w, h) = decode_embedded_tray_ico().expect("quickconvert.ico should decode");
+        assert!(w >= 16 && h >= 16);
+        assert_eq!(rgba.len(), (w * h * 4) as usize);
     }
 
     #[test]

@@ -8,6 +8,7 @@ pub enum CliCommand {
     Settings,
     Register,
     Unregister,
+    Tray,
 }
 
 /// Parses command-line arguments into a [`CliCommand`].
@@ -31,6 +32,10 @@ pub fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<CliCommand,
         "unregister" => {
             ensure_no_extra_args("unregister", iter)?;
             Ok(CliCommand::Unregister)
+        }
+        "tray" => {
+            ensure_no_extra_args("tray", iter)?;
+            Ok(CliCommand::Tray)
         }
         "convert" => parse_convert_args(iter),
         other => Err(format!("unknown subcommand: '{other}'")),
@@ -130,6 +135,11 @@ mod tests {
             parse_args(to_args(&["quickconvert.exe", "unregister"])).unwrap(),
             CliCommand::Unregister
         );
+        assert_eq!(
+            parse_args(to_args(&["quickconvert.exe", "tray"])).unwrap(),
+            CliCommand::Tray
+        );
+        assert!(parse_args(to_args(&["quickconvert.exe", "tray", "extra"])).is_err());
 
         let unicode_path = r"C:\Users\Alice\My Photos\Türkçe dosya (1).jpg";
         assert_eq!(

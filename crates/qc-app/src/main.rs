@@ -14,9 +14,10 @@ use qc_core::i18n::LocaleCatalog;
 use qc_core::output::{move_to_recycle_bin, ConversionOutput};
 use qc_engines::{engine_short_name, EngineManager, EngineRouter, RouterEvent};
 use qc_shell::{
-    aggregate_invocation, max_parallelism_for, run_batch, BatchConfig, BatchRole,
-    NotificationPolicy, Notifier, RegistryMenuManager, ToastKind, TrayAction, TrayHandle,
-    WindowsToastNotifier, PROGRESS_TOAST_THRESHOLD_MS, SHORT_JOB_THRESHOLD_MS,
+    aggregate_invocation, max_parallelism_for, remove_launch_at_startup, run_batch,
+    set_launch_at_startup, stop_tray_host, BatchConfig, BatchRole, NotificationPolicy, Notifier,
+    RegistryMenuManager, ToastKind, WindowsToastNotifier, PROGRESS_TOAST_THRESHOLD_MS,
+    SHORT_JOB_THRESHOLD_MS,
 };
 use std::path::PathBuf;
 use std::process::{Command, ExitCode};
@@ -24,8 +25,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering}
 use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    DispatchMessageW, MessageBoxW, PeekMessageW, TranslateMessage, IDYES, MB_ICONQUESTION,
-    MB_SETFOREGROUND, MB_TOPMOST, MB_YESNO, MSG, PM_REMOVE,
+    MessageBoxW, IDYES, MB_ICONQUESTION, MB_SETFOREGROUND, MB_TOPMOST, MB_YESNO,
 };
 
 const PROGRESS_TOAST_INTERVAL_MS: u64 = 200;
@@ -50,6 +50,7 @@ fn main() -> ExitCode {
         }
         CliCommand::Register => run_register(),
         CliCommand::Unregister => run_unregister(),
+        CliCommand::Tray => run_tray_host(),
         CliCommand::Convert { target, path } => run_convert(target, path),
     }
 }
@@ -114,11 +115,42 @@ fn run_register() -> ExitCode {
 }
 
 fn run_unregister() -> ExitCode {
+    let _ = stop_tray_host();
+    let _ = remove_launch_at_startup();
     let manager = RegistryMenuManager::production(RegistryMenuManager::default_tracking_file());
     match manager.unregister() {
         Ok(_) => ExitCode::SUCCESS,
         Err(_) => ExitCode::FAILURE,
     }
+}
+
+fn run_tray_host() -> ExitCode {
+    let config = AppConfig::load_from(&AppConfig::default_config_path());
+    let catalog = resolve_catalog(&config);
+    qc_shell::run_tray_host(&catalog, || {
+        if let Ok(exe) = std::env::current_exe() {
+            let _ = Command::new(exe).arg("settings").spawn();
+        }
+    });
+    ExitCode::SUCCESS
+}
+
+/// Synchronizes Windows startup registration and the persistent background tray process
+/// to match `config.show_tray_icon` and `config.launch_at_startup`.
+pub(crate) fn sync_tray_and_startup(config: &AppConfig) -> Result<(), String> {
+    let exe_path =
+        std::env::current_exe().map_err(|e| format!("Failed to locate executable: {e}"))?;
+    let startup_enabled = config.show_tray_icon && config.launch_at_startup;
+    set_launch_at_startup(&exe_path, startup_enabled).map_err(|e| e.to_string())?;
+
+    let _ = stop_tray_host();
+    if config.show_tray_icon {
+        Command::new(&exe_path)
+            .arg("tray")
+            .spawn()
+            .map_err(|e| format!("Failed to start tray host: {e}"))?;
+    }
+    Ok(())
 }
 
 fn run_convert(target: Format, path: PathBuf) -> ExitCode {
@@ -149,7 +181,7 @@ fn run_convert(target: Format, path: PathBuf) -> ExitCode {
         VisibilityMode::TaskbarProgress => {
             run_with_progress_window(paths, target, max_workers, &config, catalog, router)
         }
-        VisibilityMode::Silent | VisibilityMode::SystemTray => {
+        VisibilityMode::Silent => {
             run_headless_batch(paths, target, max_workers, &config, &catalog, &router)
         }
     }
@@ -221,6 +253,48 @@ fn prompt_yes_no_dialog(title: &str, body: &str) -> bool {
         )
     };
     choice == IDYES
+}
+
+#[derive(Debug)]
+enum ProgressWindowDecision {
+    SkipWindow,
+    ShowWindow(Vec<ProgressMessage>),
+}
+
+/// Buffers progress messages for up to `delay` before deciding whether to open the progress window.
+/// Fast clean completions skip opening the window; errors, engine downloads, and longer jobs open it.
+fn wait_before_showing_progress_window(
+    rx: &mpsc::Receiver<ProgressMessage>,
+    delay: Duration,
+) -> ProgressWindowDecision {
+    let deadline = Instant::now() + delay;
+    let mut buffered = Vec::new();
+    loop {
+        let now = Instant::now();
+        if now >= deadline {
+            return ProgressWindowDecision::ShowWindow(buffered);
+        }
+        match rx.recv_timeout(deadline.saturating_duration_since(now)) {
+            Ok(msg) => {
+                let decision = match &msg {
+                    ProgressMessage::AllDone { failed: 0, .. } => Some(true),
+                    ProgressMessage::AllDone { .. }
+                    | ProgressMessage::EngineDownloading { .. } => Some(false),
+                    _ => None,
+                };
+                buffered.push(msg);
+                match decision {
+                    Some(true) => return ProgressWindowDecision::SkipWindow,
+                    Some(false) => return ProgressWindowDecision::ShowWindow(buffered),
+                    None => {}
+                }
+            }
+            Err(mpsc::RecvTimeoutError::Timeout)
+            | Err(mpsc::RecvTimeoutError::Disconnected) => {
+                return ProgressWindowDecision::ShowWindow(buffered);
+            }
+        }
+    }
 }
 
 fn run_with_progress_window(
@@ -312,7 +386,19 @@ fn run_with_progress_window(
         failed == 0
     });
 
-    let ui_ok = ui_progress::run_progress_window(title, rx, cancel).is_ok();
+    let ui_ok = if config.show_progress_on_short {
+        ui_progress::run_progress_window(title, Vec::new(), rx, cancel).is_ok()
+    } else {
+        match wait_before_showing_progress_window(
+            &rx,
+            Duration::from_millis(SHORT_JOB_THRESHOLD_MS),
+        ) {
+            ProgressWindowDecision::SkipWindow => true,
+            ProgressWindowDecision::ShowWindow(buffered) => {
+                ui_progress::run_progress_window(title, buffered, rx, cancel).is_ok()
+            }
+        }
+    };
     let worker_ok = worker.join().unwrap_or(false);
 
     if engine_was_downloaded.load(Ordering::Relaxed) {
@@ -334,7 +420,6 @@ fn run_headless_batch(
     catalog: &LocaleCatalog,
     router: &EngineRouter,
 ) -> ExitCode {
-    let tray = TrayHandle::create_if_enabled(config.visibility, catalog);
     let policy = NotificationPolicy {
         visibility: config.visibility,
         notify_on_short_success: config.notify_on_short_success,
@@ -350,129 +435,103 @@ fn run_headless_batch(
     let progress_toast_shown = AtomicBool::new(false);
     let last_progress_toast_ms = AtomicU64::new(0);
 
-    let execute = || {
-        run_batch(paths, max_workers, &cancel, |src| {
-            let idx = item_counter.fetch_add(1, Ordering::Relaxed);
-            let file_name = src
-                .file_name()
-                .map(|n| n.to_string_lossy().into_owned())
-                .unwrap_or_else(|| src.display().to_string());
-            let job = ConversionJob {
-                source: src.to_path_buf(),
-                target,
-                quality: config.quality,
-                recycle_original: config.recycle_original,
-            };
+    let results = run_batch(paths, max_workers, &cancel, |src| {
+        let idx = item_counter.fetch_add(1, Ordering::Relaxed);
+        let file_name = src
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| src.display().to_string());
+        let job = ConversionJob {
+            source: src.to_path_buf(),
+            target,
+            quality: config.quality,
+            recycle_original: config.recycle_original,
+        };
 
-            let res = router.convert(&job, &cancel, &|event| {
-                let elapsed_ms = started.elapsed().as_millis() as u64;
-                match event {
-                    RouterEvent::EngineDownloadStarted { engine } => {
-                        engine_was_downloaded.store(true, Ordering::Relaxed);
-                        let body = catalog
-                            .t("notify.downloading_engine")
-                            .replace("{engine}", engine_short_name(engine));
-                        if !progress_toast_shown.swap(true, Ordering::Relaxed) {
-                            last_progress_toast_ms.store(elapsed_ms, Ordering::Relaxed);
-                            policy.notify(
-                                &notifier,
-                                "QuickConvert",
-                                &body,
-                                ToastKind::Progress { fraction: 0.0 },
-                                elapsed_ms.max(PROGRESS_TOAST_THRESHOLD_MS),
-                            );
-                        }
-                    }
-                    RouterEvent::EngineDownloadProgress { engine, fraction } => {
-                        let body = catalog
-                            .t("notify.downloading_engine")
-                            .replace("{engine}", engine_short_name(engine));
-                        maybe_notify_progress(
-                            &policy,
+        let res = router.convert(&job, &cancel, &|event| {
+            let elapsed_ms = started.elapsed().as_millis() as u64;
+            match event {
+                RouterEvent::EngineDownloadStarted { engine } => {
+                    engine_was_downloaded.store(true, Ordering::Relaxed);
+                    let body = catalog
+                        .t("notify.downloading_engine")
+                        .replace("{engine}", engine_short_name(engine));
+                    if !progress_toast_shown.swap(true, Ordering::Relaxed) {
+                        last_progress_toast_ms.store(elapsed_ms, Ordering::Relaxed);
+                        policy.notify(
                             &notifier,
-                            &last_progress_toast_ms,
-                            &progress_toast_shown,
+                            "QuickConvert",
                             &body,
-                            fraction,
-                            elapsed_ms,
-                            true,
-                        );
-                    }
-                    RouterEvent::ConversionProgress(fraction) => {
-                        batch_progress.update(idx, fraction);
-                        let batch_fraction = batch_progress.aggregate();
-                        let force_show = progress_toast_shown.load(Ordering::Relaxed);
-                        let body = format_conversion_toast_body(
-                            &file_name,
-                            completed.load(Ordering::Relaxed),
-                            total,
-                            &catalog.t("progress.converting"),
-                        );
-                        maybe_notify_progress(
-                            &policy,
-                            &notifier,
-                            &last_progress_toast_ms,
-                            &progress_toast_shown,
-                            &body,
-                            batch_fraction,
-                            elapsed_ms,
-                            force_show,
+                            ToastKind::Progress { fraction: 0.0 },
+                            elapsed_ms.max(PROGRESS_TOAST_THRESHOLD_MS),
                         );
                     }
                 }
-            });
+                RouterEvent::EngineDownloadProgress { engine, fraction } => {
+                    let body = catalog
+                        .t("notify.downloading_engine")
+                        .replace("{engine}", engine_short_name(engine));
+                    maybe_notify_progress(
+                        &policy,
+                        &notifier,
+                        &last_progress_toast_ms,
+                        &progress_toast_shown,
+                        &body,
+                        fraction,
+                        elapsed_ms,
+                        true,
+                    );
+                }
+                RouterEvent::ConversionProgress(fraction) => {
+                    batch_progress.update(idx, fraction);
+                    let batch_fraction = batch_progress.aggregate();
+                    let force_show = progress_toast_shown.load(Ordering::Relaxed);
+                    let body = format_conversion_toast_body(
+                        &file_name,
+                        completed.load(Ordering::Relaxed),
+                        total,
+                        &catalog.t("progress.converting"),
+                    );
+                    maybe_notify_progress(
+                        &policy,
+                        &notifier,
+                        &last_progress_toast_ms,
+                        &progress_toast_shown,
+                        &body,
+                        batch_fraction,
+                        elapsed_ms,
+                        force_show,
+                    );
+                }
+            }
+        });
 
-            batch_progress.mark_done(idx);
-            let done_now = completed.fetch_add(1, Ordering::Relaxed) + 1;
-            if progress_toast_shown.load(Ordering::Relaxed) {
-                let elapsed_ms = started.elapsed().as_millis() as u64;
-                let body = format_conversion_toast_body(
-                    &file_name,
-                    done_now,
-                    total,
-                    &catalog.t("progress.converting"),
-                );
-                maybe_notify_progress(
-                    &policy,
-                    &notifier,
-                    &last_progress_toast_ms,
-                    &progress_toast_shown,
-                    &body,
-                    batch_progress.aggregate(),
-                    elapsed_ms,
-                    true,
-                );
-            }
-            if res.is_ok() && config.recycle_original {
-                let _ = move_to_recycle_bin(src);
-            }
-            res
-        })
-    };
-
-    let results = if tray.is_active() {
-        match run_with_pump(execute, || {
-            pump_win32_messages();
-            poll_tray_actions(&tray, &cancel);
-            let done_count = completed.load(Ordering::Relaxed);
-            tray.set_tooltip(&format!("QuickConvert ({done_count}/{total})"));
-        }) {
-            Ok(results) => results,
-            Err(()) => {
-                let elapsed_ms = started.elapsed().as_millis() as u64;
-                policy.notify(
-                    &notifier,
-                    "QuickConvert",
-                    &catalog.t("notify.failed"),
-                    ToastKind::Error,
-                    elapsed_ms,
-                );
-                return ExitCode::FAILURE;
-            }
+        batch_progress.mark_done(idx);
+        let done_now = completed.fetch_add(1, Ordering::Relaxed) + 1;
+        if progress_toast_shown.load(Ordering::Relaxed) {
+            let elapsed_ms = started.elapsed().as_millis() as u64;
+            let body = format_conversion_toast_body(
+                &file_name,
+                done_now,
+                total,
+                &catalog.t("progress.converting"),
+            );
+            maybe_notify_progress(
+                &policy,
+                &notifier,
+                &last_progress_toast_ms,
+                &progress_toast_shown,
+                &body,
+                batch_progress.aggregate(),
+                elapsed_ms,
+                true,
+            );
         }
-    } else {
-        execute()
-    };
+        if res.is_ok() && config.recycle_original {
+            let _ = move_to_recycle_bin(src);
+        }
+        res
+    });
 
     if engine_was_downloaded.load(Ordering::Relaxed) {
         sync_context_menu_if_registered(config, catalog, Arc::clone(router.engine_manager()));
@@ -524,44 +583,6 @@ fn run_headless_batch(
         ExitCode::SUCCESS
     } else {
         ExitCode::FAILURE
-    }
-}
-
-struct DoneGuard<'a>(&'a AtomicBool);
-
-impl Drop for DoneGuard<'_> {
-    fn drop(&mut self) {
-        self.0.store(true, Ordering::Release);
-    }
-}
-
-fn run_with_pump<T: Send>(
-    work: impl FnOnce() -> T + Send,
-    mut on_tick: impl FnMut(),
-) -> Result<T, ()> {
-    let done = AtomicBool::new(false);
-    std::thread::scope(|scope| {
-        let handle = scope.spawn(|| {
-            let _guard = DoneGuard(&done);
-            work()
-        });
-        while !done.load(Ordering::Acquire) {
-            on_tick();
-            std::thread::sleep(Duration::from_millis(25));
-        }
-        handle.join().map_err(|_| ())
-    })
-}
-
-fn pump_win32_messages() {
-    // SAFETY: `msg` is stack-allocated and `PeekMessageW` processes queued thread messages
-    // so `tray-icon` receives mouse and menu events while converting in `SystemTray` mode.
-    unsafe {
-        let mut msg: MSG = std::mem::zeroed();
-        while PeekMessageW(&mut msg, std::ptr::null_mut(), 0, 0, PM_REMOVE) != 0 {
-            TranslateMessage(&msg);
-            DispatchMessageW(&msg);
-        }
     }
 }
 
@@ -694,21 +715,6 @@ fn maybe_notify_progress(
     }
 }
 
-fn poll_tray_actions(tray: &TrayHandle, cancel: &AtomicBool) {
-    while let Some(action) = tray.try_recv_action() {
-        match action {
-            TrayAction::Quit => {
-                cancel.store(true, Ordering::Relaxed);
-            }
-            TrayAction::OpenSettings => {
-                if let Ok(exe) = std::env::current_exe() {
-                    let _ = Command::new(exe).arg("settings").spawn();
-                }
-            }
-        }
-    }
-}
-
 fn output_target_path(output: &ConversionOutput) -> PathBuf {
     match output {
         ConversionOutput::SingleFile(path) => path.clone(),
@@ -798,26 +804,6 @@ mod tests {
     }
 
     #[test]
-    fn done_guard_and_pump_exit_cleanly_when_worker_panics() {
-        let done = AtomicBool::new(false);
-        let unwind = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let _guard = DoneGuard(&done);
-            panic!("simulated parser panic");
-        }));
-        assert!(unwind.is_err());
-        assert!(
-            done.load(Ordering::Acquire),
-            "DoneGuard must set flag even when worker unwinds"
-        );
-
-        let result: Result<(), ()> = run_with_pump(
-            || -> () { panic!("simulated scoped worker panic") },
-            || {},
-        );
-        assert_eq!(result, Err(()));
-    }
-
-    #[test]
     fn batch_progress_tracker_is_monotonic_for_parallel_items_and_preserves_single_indeterminate() {
         let single = BatchProgressTracker::new(1);
         single.update(0, f32::NAN);
@@ -876,5 +862,59 @@ mod tests {
         let recorded = notifier.0.lock().unwrap();
         assert_eq!(recorded.len(), 2);
         assert_eq!(recorded[1], ToastKind::Progress { fraction: 1.0 });
+    }
+
+    #[test]
+    fn wait_before_showing_progress_window_skips_fast_success_and_shows_errors_or_slow_jobs() {
+        // Fast clean success skips opening the progress window.
+        let (tx, rx) = mpsc::channel();
+        tx.send(ProgressMessage::Total(1)).unwrap();
+        tx.send(ProgressMessage::AllDone {
+            succeeded: 1,
+            failed: 0,
+            last_output: None,
+        })
+        .unwrap();
+        assert!(matches!(
+            wait_before_showing_progress_window(&rx, Duration::from_millis(200)),
+            ProgressWindowDecision::SkipWindow
+        ));
+
+        // Fast failure opens the progress window immediately with buffered messages.
+        let (tx, rx) = mpsc::channel();
+        tx.send(ProgressMessage::Total(1)).unwrap();
+        tx.send(ProgressMessage::AllDone {
+            succeeded: 0,
+            failed: 1,
+            last_output: None,
+        })
+        .unwrap();
+        match wait_before_showing_progress_window(&rx, Duration::from_millis(200)) {
+            ProgressWindowDecision::ShowWindow(msgs) => assert_eq!(msgs.len(), 2),
+            ProgressWindowDecision::SkipWindow => panic!("fast error must open progress window"),
+        }
+
+        // Engine download opens the progress window immediately.
+        let (tx, rx) = mpsc::channel();
+        tx.send(ProgressMessage::EngineDownloading {
+            engine: EngineId::Ffmpeg,
+            fraction: 0.0,
+        })
+        .unwrap();
+        match wait_before_showing_progress_window(&rx, Duration::from_millis(200)) {
+            ProgressWindowDecision::ShowWindow(msgs) => assert_eq!(msgs.len(), 1),
+            ProgressWindowDecision::SkipWindow => {
+                panic!("engine download must open progress window")
+            }
+        }
+
+        // Slow job opens the progress window once the delay elapses.
+        let (tx, rx) = mpsc::channel();
+        tx.send(ProgressMessage::Total(1)).unwrap();
+        let _keep_tx_alive = tx;
+        match wait_before_showing_progress_window(&rx, Duration::from_millis(25)) {
+            ProgressWindowDecision::ShowWindow(msgs) => assert_eq!(msgs.len(), 1),
+            ProgressWindowDecision::SkipWindow => panic!("slow job must open progress window"),
+        }
     }
 }

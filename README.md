@@ -13,7 +13,7 @@
 
 Right-click any file in File Explorer, choose **Convert to ▸ `<format>`**, and the output appears next to the original — no console flash, no background clutter, no uploads.
 
-[**Download Installer (`v0.3.6`)**](https://github.com/overflowd/QuickConvert/releases/latest) · [Portable ZIP](https://github.com/overflowd/QuickConvert/releases/latest)
+[**Download Installer (`v0.3.7`)**](https://github.com/overflowd/QuickConvert/releases/latest) · [Portable ZIP](https://github.com/overflowd/QuickConvert/releases/latest)
 
 <br />
 
@@ -82,10 +82,10 @@ Open **QuickConvert** from the Start Menu, from **Settings...** inside the conte
 - **Appearance:** `System` (default), `Light`, or `Dark` Nordic Utility Sheet theme with live switching across Settings and Progress windows.
 - **In-App Updates:** Checks GitHub Releases on launch and on demand via **Check for Updates**, with one-click updating for both installed and portable copies.
 - **Visibility Modes:**
-  - **Silent (default):** No taskbar window; native Windows Toast notifications for errors, long jobs, engine downloads, and optional short-job completion.
-  - **Progress Window:** Compact live progress window with per-file progress, **Cancel**, and **Open Folder**.
-  - **System Tray:** Quiet notification-area icon while conversions run.
-- **Context Menu & Quality:** Toggle categories, customize per-format target lists (enforcing Explorer's 16-item submenu cap), tune image quality (`1–100`), video encoding preset (`Fast / Balanced / High`), audio bitrate (`128 / 192 / 320 kbps`), and manage downloaded Tier 3 engines.
+  - **Silent (default):** No taskbar window; native Windows Toast notifications for errors, long jobs, engine downloads, and optional short-job (`< 2s`) notifications.
+  - **Progress Window:** Compact live progress window with per-file progress, **Cancel**, **Open Folder**, and **Close** (stays open after completion until you close it, with an optional toggle for short `< 2s` conversions).
+- **Persistent System Tray & Startup:** Optional always-visible system tray icon (left-click opens Settings, right-click opens Settings / Quit) with a separate Windows startup toggle.
+- **Context Menu, Quality & Engines:** Toggle categories, customize per-format target lists (enforcing Explorer's 16-item submenu cap), tune image quality (`1–100`), video encoding preset (`Fast / Balanced / High`), audio bitrate (`128 / 192 / 320 kbps`), and manage downloadable Tier 3 engines with inspectable download URLs and SHA-256 checksums.
 
 <p align="center">
   <img src="assets/screenshots/settings-general.png" width="720" alt="QuickConvert Settings — General tab" />
@@ -119,7 +119,7 @@ Open **QuickConvert** from the Start Menu, from **Settings...** inside the conte
 ## Installation & Portable Usage
 
 ### Per-User Windows Installer (Recommended)
-Download **`QuickConvert-Setup-0.3.6-x64.exe`** from the [Latest Release](https://github.com/overflowd/QuickConvert/releases/latest):
+Download **`QuickConvert-Setup-0.3.7-x64.exe`** from the [Latest Release](https://github.com/overflowd/QuickConvert/releases/latest):
 - No UAC / Administrator prompt (`PrivilegesRequired=lowest`).
 - Installs to `%LocalAppData%\QuickConvert\` and registers `HKCU` context menu entries automatically.
 - Uninstalling removes all `HKCU` Registry entries and optionally asks whether to delete cached engines and settings.
@@ -133,7 +133,7 @@ scoop install quickconvert
 ```
 
 ### Portable ZIP & CLI Usage
-Extract **`QuickConvert-0.3.6-win64-portable.zip`** anywhere and manage context menu registration per user:
+Extract **`QuickConvert-0.3.7-win64-portable.zip`** anywhere and manage context menu registration per user:
 
 ```powershell
 # Register classic context menu entries under HKCU

@@ -25,6 +25,12 @@ pub const PRODUCTION_ROOT_SUBKEY: &str = r"Software\Classes\SystemFileAssociatio
 /// Production per-user registry subkey for QuickConvert's Application User Model ID.
 pub const PRODUCTION_AUMID_SUBKEY: &str = r"Software\Classes\AppUserModelId\QuickConvert.App";
 
+/// Production per-user Windows Run startup registry subkey.
+pub const PRODUCTION_STARTUP_SUBKEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
+
+/// Value name registered under [`PRODUCTION_STARTUP_SUBKEY`] when startup tray launch is enabled.
+pub const STARTUP_VALUE_NAME: &str = "QuickConvert";
+
 const APP_DISPLAY_NAME: &str = "QuickConvert";
 const APP_ICON_BG_COLOR: &str = "FF2563EB";
 
@@ -436,4 +442,60 @@ fn save_tracked_extensions(path: &Path, extensions: &BTreeSet<String>) -> Result
     }
     write_result?;
     Ok(())
+}
+
+/// Enables or disables starting QuickConvert in the system tray at Windows sign-in.
+pub fn set_launch_at_startup(exe_path: &Path, enabled: bool) -> Result<(), ShellError> {
+    set_launch_at_startup_in(PRODUCTION_STARTUP_SUBKEY, exe_path, enabled)
+}
+
+/// Removes QuickConvert from Windows sign-in startup if registered.
+pub fn remove_launch_at_startup() -> Result<(), ShellError> {
+    remove_launch_at_startup_in(PRODUCTION_STARTUP_SUBKEY)
+}
+
+/// Enables or disables the startup Run value under a custom `HKCU` subkey (testable).
+pub fn set_launch_at_startup_in(
+    subkey: &str,
+    exe_path: &Path,
+    enabled: bool,
+) -> Result<(), ShellError> {
+    if !enabled {
+        return remove_launch_at_startup_in(subkey);
+    }
+    let exe_str = exe_path.to_str().ok_or_else(|| {
+        ShellError::InvalidPath("executable path contains non-UTF-8 characters".into())
+    })?;
+    if exe_str.is_empty() || exe_str.contains('"') || exe_str.contains('\0') {
+        return Err(ShellError::InvalidPath(
+            "executable path is empty or contains invalid characters".into(),
+        ));
+    }
+    let hkcu = RegKey::predef(HKEY_CURRENT_USER);
+    let (key, _) = hkcu.create_subkey(subkey).map_err(|e| {
+        ShellError::Registry(format!("failed to open/create '{subkey}': {e}"))
+    })?;
+    let cmd = format!("\"{exe_str}\" tray");
+    set_reg_value(&key, STARTUP_VALUE_NAME, &cmd, subkey)
+}
+
+/// Removes the QuickConvert startup Run value from a custom `HKCU` subkey (testable).
+pub fn remove_launch_at_startup_in(subkey: &str) -> Result<(), ShellError> {
+    let hkcu = RegKey::predef(HKEY_CURRENT_USER);
+    let key = match hkcu.open_subkey_with_flags(subkey, winreg::enums::KEY_SET_VALUE) {
+        Ok(k) => k,
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(()),
+        Err(err) => {
+            return Err(ShellError::Registry(format!(
+                "failed to open '{subkey}': {err}"
+            )))
+        }
+    };
+    match key.delete_value(STARTUP_VALUE_NAME) {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(ShellError::Registry(format!(
+            "failed to delete '{STARTUP_VALUE_NAME}' from '{subkey}': {err}"
+        ))),
+    }
 }
