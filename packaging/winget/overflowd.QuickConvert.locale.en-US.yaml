@@ -1,7 +1,7 @@
 # yaml-language-server: $schema=https://aka.ms/winget-manifest.defaultLocale.1.12.0.schema.json
 
 PackageIdentifier: overflowd.QuickConvert
-PackageVersion: 0.3.6
+PackageVersion: 0.3.7
 PackageLocale: en-US
 Publisher: QuickConvert Contributors
 PublisherUrl: https://github.com/overflowd/QuickConvert
@@ -26,6 +26,6 @@ Tags:
 - privacy
 - rust
 - video-converter
-ReleaseNotesUrl: https://github.com/overflowd/QuickConvert/releases/tag/v0.3.6
+ReleaseNotesUrl: https://github.com/overflowd/QuickConvert/releases/tag/v0.3.7
 ManifestType: defaultLocale
 ManifestVersion: 1.12.0
