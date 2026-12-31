@@ -93,6 +93,7 @@
   "settings.engines.desc.pdf_renderer": "Required to render PDF pages into images (PDF -> PNG, JPG, WebP).",
   "settings.engines.desc.imagemagick": "Required to read and convert HEIC/HEIF, PSD, and AVIF image files into other formats.",
   "settings.save_apply": "Save & Apply",
+  "settings.unsaved_changes": "Unsaved changes",
   "settings.close": "Close",
   "settings.status.saved": "Settings saved and context menu updated",
   "settings.status.registered": "Context menu registered",

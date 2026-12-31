@@ -12,10 +12,10 @@ path = "src/main.rs"
 qc-core = { path = "../qc-core" }
 qc-engines = { path = "../qc-engines" }
 qc-shell = { path = "../qc-shell" }
-eframe = { version = "0.38", default-features = false, features = ["glow", "default_fonts", "system_fonts", "links"] }
+iced = { version = "0.14", default-features = false, features = ["tiny-skia", "crisp", "svg", "smol"] }
 windows-sys = { version = "0.59", features = [
     "Win32_Foundation",
-    "Win32_System_Diagnostics_Debug",
+    "Win32_Graphics_Dwm",
     "Win32_UI_WindowsAndMessaging",
 ] }
 

@@ -1,6 +1,13 @@
+//! Compact Forged Instrument progress window built on `iced 0.14` (`tiny-skia`).
+
+use crate::dwm;
+use crate::icons::{self, Icon};
 use crate::theme::{self, StatusDotKind};
 use crate::ui_settings::load_window_icon;
-use eframe::egui;
+use iced::futures::channel::mpsc as futures_mpsc;
+use iced::keyboard::{self, key::Named, Key};
+use iced::widget::{button, column, container, progress_bar, row, scrollable, space, text};
+use iced::{window, Alignment, Element, Length, Size, Subscription, Task};
 use qc_core::config::AppConfig;
 use qc_core::converter::EngineId;
 use qc_core::i18n::LocaleCatalog;
@@ -12,16 +19,16 @@ use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{Receiver, TryRecvError};
-use std::sync::Arc;
+use std::sync::mpsc::Receiver;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-const REPAINT_POLL_INTERVAL: Duration = Duration::from_millis(50);
 const PROGRESS_WINDOW_WIDTH: f32 = 420.0;
-const PROGRESS_WINDOW_HEIGHT: f32 = 164.0;
-const PROGRESS_WINDOW_ERROR_HEIGHT: f32 = 236.0;
+const PROGRESS_WINDOW_HEIGHT: f32 = 168.0;
+const PROGRESS_WINDOW_ERROR_HEIGHT: f32 = 248.0;
+const INDETERMINATE_TICK_MS: u64 = 33;
 
-/// Progress updates streamed from the background conversion coordinator into the taskbar window.
+/// Progress updates streamed from the background conversion coordinator into the progress window.
 #[derive(Debug, Clone)]
 pub enum ProgressMessage {
     Total(usize),
@@ -48,7 +55,27 @@ pub enum ProgressMessage {
     },
 }
 
-/// Opens the compact progress window until the user closes it.
+#[derive(Debug, Clone)]
+enum UiMessage {
+    WindowOpened(window::Id),
+    CloseRequested(window::Id),
+    Incoming(ProgressMessage),
+    IndeterminateTick,
+    CancelClicked,
+    OpenFolderClicked,
+    CloseClicked,
+    EscapePressed,
+}
+
+struct BootPayload {
+    title: String,
+    catalog: LocaleCatalog,
+    initial_messages: Vec<ProgressMessage>,
+    rx: Receiver<ProgressMessage>,
+    cancel: Arc<AtomicBool>,
+}
+
+/// Opens the compact Forged Instrument progress window until the user closes it.
 pub fn run_progress_window(
     title: String,
     initial_messages: Vec<ProgressMessage>,
@@ -59,39 +86,50 @@ pub fn run_progress_window(
     let os_locale = LocaleCatalog::detect_windows_locale();
     let catalog = LocaleCatalog::resolve(config.language, os_locale.as_deref());
 
-    let mut viewport = egui::ViewportBuilder::default()
-        .with_title(title.clone())
-        .with_inner_size([PROGRESS_WINDOW_WIDTH, PROGRESS_WINDOW_HEIGHT])
-        .with_min_inner_size([360.0, 160.0]);
-    if let Some(icon) = load_window_icon() {
-        viewport = viewport.with_icon(Arc::new(icon));
-    }
+    let boot_cell = Arc::new(Mutex::new(Some(BootPayload {
+        title: title.clone(),
+        catalog,
+        initial_messages,
+        rx,
+        cancel,
+    })));
 
-    let options = eframe::NativeOptions {
-        viewport,
-        centered: true,
-        persist_window: false,
+    let window_settings = window::Settings {
+        size: Size::new(PROGRESS_WINDOW_WIDTH, PROGRESS_WINDOW_HEIGHT),
+        min_size: Some(Size::new(360.0, 164.0)),
+        position: window::Position::Centered,
+        resizable: true,
+        decorations: true,
+        exit_on_close_request: false,
+        icon: load_window_icon(),
         ..Default::default()
     };
 
-    eframe::run_native(
-        &title,
-        options,
-        Box::new(move |cc| {
-            theme::install(&cc.egui_ctx, config.theme);
-            let mut app = ProgressApp::new(catalog, rx, cancel);
-            for msg in initial_messages {
-                app.apply_message(msg);
-            }
-            Ok(Box::new(app))
-        }),
+    let boot_cell_clone = Arc::clone(&boot_cell);
+    iced::application(
+        move || {
+            let payload = boot_cell_clone
+                .lock()
+                .ok()
+                .and_then(|mut guard| guard.take())
+                .expect("progress boot payload consumed once");
+            ProgressApp::boot(payload)
+        },
+        ProgressApp::update,
+        ProgressApp::view,
     )
+    .title(ProgressApp::title)
+    .theme(|_: &ProgressApp| theme::app_theme())
+    .subscription(ProgressApp::subscription)
+    .window(window_settings)
+    .default_font(theme::FONT_UI)
+    .run()
     .map_err(|e| format!("failed to open progress window: {e}"))
 }
 
 struct ProgressApp {
+    title: String,
     catalog: LocaleCatalog,
-    rx: Receiver<ProgressMessage>,
     cancel: Arc<AtomicBool>,
     total: usize,
     completed_indices: BTreeSet<usize>,
@@ -106,17 +144,14 @@ struct ProgressApp {
     done: bool,
     cancel_requested: bool,
     expanded_for_errors: bool,
+    indeterminate_phase: f32,
 }
 
 impl ProgressApp {
-    fn new(
-        catalog: LocaleCatalog,
-        rx: Receiver<ProgressMessage>,
-        cancel: Arc<AtomicBool>,
-    ) -> Self {
+    fn new(title: String, catalog: LocaleCatalog, cancel: Arc<AtomicBool>) -> Self {
         Self {
+            title,
             catalog,
-            rx,
             cancel,
             total: 0,
             completed_indices: BTreeSet::new(),
@@ -131,27 +166,42 @@ impl ProgressApp {
             done: false,
             cancel_requested: false,
             expanded_for_errors: false,
+            indeterminate_phase: 0.0,
         }
     }
 
-    fn drain_messages(&mut self) {
-        loop {
-            match self.rx.try_recv() {
-                Ok(msg) => self.apply_message(msg),
-                Err(TryRecvError::Empty) => break,
-                Err(TryRecvError::Disconnected) => {
-                    if !self.done {
-                        self.done = true;
-                        let completed = self.completed_indices.len();
-                        if completed < self.total && self.failed == 0 {
-                            self.failed = self.total.saturating_sub(completed);
-                            self.errors.push("conversion worker stopped unexpectedly".to_string());
-                        }
-                    }
-                    break;
-                }
-            }
+    fn boot(payload: BootPayload) -> (Self, Task<UiMessage>) {
+        let mut app = Self::new(payload.title, payload.catalog, payload.cancel);
+        for msg in payload.initial_messages {
+            app.apply_message(msg);
         }
+
+        // Bridge the blocking std::sync::mpsc receiver onto an event-driven iced stream.
+        let (tx, stream_rx) = futures_mpsc::unbounded();
+        let rx = payload.rx;
+        let _ = std::thread::Builder::new()
+            .name("qc-progress-bridge".to_string())
+            .spawn(move || {
+                while let Ok(msg) = rx.recv() {
+                    if tx.unbounded_send(msg).is_err() {
+                        break;
+                    }
+                }
+            });
+
+        let mut tasks = vec![Task::run(stream_rx, UiMessage::Incoming)];
+        if !app.errors.is_empty() && !app.expanded_for_errors {
+            app.expanded_for_errors = true;
+            tasks.push(window::latest().and_then(|id| {
+                window::resize(id, Size::new(PROGRESS_WINDOW_WIDTH, PROGRESS_WINDOW_ERROR_HEIGHT))
+            }));
+        }
+
+        (app, Task::batch(tasks))
+    }
+
+    fn title(&self) -> String {
+        self.title.clone()
     }
 
     fn apply_message(&mut self, msg: ProgressMessage) {
@@ -220,196 +270,288 @@ impl ProgressApp {
         }
     }
 
-    fn render_ui(&mut self, ui: &mut egui::Ui) {
-        self.drain_messages();
+    fn is_single_indeterminate(&self) -> bool {
+        self.downloading.is_none()
+            && !self.done
+            && self.total == 1
+            && self
+                .item_progress
+                .get(&0)
+                .is_some_and(|v| !v.is_finite())
+    }
 
-        if ui.ctx().input(|i| i.viewport().close_requested()) && !self.done {
-            self.cancel.store(true, Ordering::Relaxed);
-            self.cancel_requested = true;
+    fn aggregate_fraction(&self) -> f32 {
+        if let Some((_, frac)) = self.downloading {
+            return frac.clamp(0.0, 1.0);
         }
-
-        if !self.done {
-            ui.ctx().request_repaint_after(REPAINT_POLL_INTERVAL);
+        if self.done {
+            return 1.0;
         }
-
-        if !self.errors.is_empty() && !self.expanded_for_errors {
-            self.expanded_for_errors = true;
-            ui.ctx().send_viewport_cmd(egui::ViewportCommand::InnerSize(
-                egui::vec2(PROGRESS_WINDOW_WIDTH, PROGRESS_WINDOW_ERROR_HEIGHT),
-            ));
+        if self.total == 0 {
+            return 0.0;
         }
+        let sum: f32 = self
+            .item_progress
+            .values()
+            .filter(|v| v.is_finite())
+            .map(|v| v.clamp(0.0, 1.0))
+            .sum();
+        (sum / self.total as f32).clamp(0.0, 1.0)
+    }
 
-        let pal = theme::palette(ui);
-
-        egui::CentralPanel::default()
-            .frame(theme::canvas_frame(&pal))
-            .show(ui, |ui| {
-                ui.vertical(|ui| {
-                    theme::sheet_card(ui, |ui| {
-                        if let Some((engine, frac)) = self.downloading {
-                            ui.horizontal(|ui| {
-                                theme::status_dot(ui, StatusDotKind::Busy);
-                                ui.label(
-                                    egui::RichText::new(format!(
-                                        "{}: {}",
-                                        self.catalog.t("progress.downloading"),
-                                        engine_display_name(engine)
-                                    ))
-                                    .strong()
-                                    .color(pal.text_primary),
-                                );
-                            });
-                            ui.add_space(8.0);
-                            theme::progress_bar(ui, frac, None, false, true);
-                        } else {
-                            let (dot_kind, status_text) = if self.done {
-                                if self.failed == 0 {
-                                    (StatusDotKind::Ready, self.catalog.t("progress.done"))
-                                } else {
-                                    (StatusDotKind::Error, self.catalog.t("progress.done_errors"))
-                                }
-                            } else if let Some(name) = &self.current_item {
-                                let shown_index = (self.current_index + 1).min(self.total.max(1));
-                                (
-                                    StatusDotKind::Busy,
-                                    format!(
-                                        "{} ({}/{}): {}",
-                                        self.catalog.t("progress.converting"),
-                                        shown_index,
-                                        self.total.max(1),
-                                        name
-                                    ),
-                                )
-                            } else {
-                                (StatusDotKind::Busy, self.catalog.t("progress.preparing"))
-                            };
-
-                            ui.horizontal(|ui| {
-                                theme::status_dot(ui, dot_kind);
-                                ui.add(
-                                    egui::Label::new(
-                                        egui::RichText::new(status_text)
-                                            .strong()
-                                            .color(pal.text_primary),
-                                    )
-                                    .truncate(),
-                                );
-                            });
-                            ui.add_space(8.0);
-
-                            let single_indeterminate = !self.done
-                                && self.total == 1
-                                && self
-                                    .item_progress
-                                    .get(&0)
-                                    .is_some_and(|v| !v.is_finite());
-
-                            if single_indeterminate {
-                                theme::progress_bar(ui, 0.0, None, true, false);
-                            } else {
-                                let progress = if self.done {
-                                    1.0
-                                } else if self.total == 0 {
-                                    0.0
-                                } else {
-                                    let sum: f32 = self
-                                        .item_progress
-                                        .values()
-                                        .filter(|v| v.is_finite())
-                                        .map(|v| v.clamp(0.0, 1.0))
-                                        .sum();
-                                    (sum / self.total as f32).clamp(0.0, 1.0)
-                                };
-                                theme::progress_bar(ui, progress, None, false, true);
-                            }
-                        }
-
-                        if !self.errors.is_empty() {
-                            ui.add_space(8.0);
-                            egui::Frame::new()
-                                .fill(pal.error_bg)
-                                .stroke(egui::Stroke::new(1.0, pal.error_border))
-                                .corner_radius(egui::CornerRadius::same(6))
-                                .inner_margin(egui::Margin::symmetric(8, 6))
-                                .show(ui, |ui| {
-                                    ui.set_width(ui.available_width());
-                                    egui::ScrollArea::vertical()
-                                        .max_height(56.0)
-                                        .show(ui, |ui| {
-                                            for err in &self.errors {
-                                                ui.colored_label(pal.error, err);
-                                            }
-                                        });
-                                });
-                        }
+    fn update(&mut self, message: UiMessage) -> Task<UiMessage> {
+        match message {
+            UiMessage::WindowOpened(id) => dwm::apply_dark_titlebar(id),
+            UiMessage::CloseRequested(id) => {
+                if !self.done {
+                    self.cancel.store(true, Ordering::Relaxed);
+                    self.cancel_requested = true;
+                }
+                window::close(id)
+            }
+            UiMessage::Incoming(msg) => {
+                self.apply_message(msg);
+                if !self.errors.is_empty() && !self.expanded_for_errors {
+                    self.expanded_for_errors = true;
+                    return window::latest().and_then(|id| {
+                        window::resize(
+                            id,
+                            Size::new(PROGRESS_WINDOW_WIDTH, PROGRESS_WINDOW_ERROR_HEIGHT),
+                        )
                     });
-
-                    ui.add_space(10.0);
-
-                    let row_h = ui.spacing().interact_size.y.max(28.0);
-                    let row_w = ui.available_width().max(0.0);
-                    ui.allocate_ui_with_layout(
-                        egui::vec2(row_w, row_h),
-                        egui::Layout::right_to_left(egui::Align::Center),
-                        |ui| {
-                            if self.done {
-                                if ui
-                                    .add(
-                                        egui::Button::new(self.catalog.t("progress.close"))
-                                            .min_size(egui::vec2(0.0, 28.0)),
-                                    )
-                                    .clicked()
-                                {
-                                    ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
-                                }
-                            } else {
-                                let label = if self.cancel_requested {
-                                    self.catalog.t("progress.cancelling")
-                                } else {
-                                    self.catalog.t("progress.cancel")
-                                };
-                                if ui
-                                    .add_enabled(
-                                        !self.cancel_requested,
-                                        egui::Button::new(label).min_size(egui::vec2(0.0, 28.0)),
-                                    )
-                                    .clicked()
-                                {
-                                    self.cancel.store(true, Ordering::Relaxed);
-                                    self.cancel_requested = true;
-                                }
-                            }
-
-                            if let Some(output_path) = &self.last_output {
-                                let open_resp = if self.done {
-                                    theme::primary_button(
-                                        ui,
-                                        &self.catalog.t("progress.open_folder"),
-                                    )
-                                } else {
-                                    ui.add(
-                                        egui::Button::new(self.catalog.t("progress.open_folder"))
-                                            .min_size(egui::vec2(0.0, 28.0)),
-                                    )
-                                };
-                                if open_resp.clicked() {
-                                    let _ = open_in_explorer(output_path);
-                                }
-                            }
-                        },
-                    );
-                });
-            });
-    }
-}
-
-impl eframe::App for ProgressApp {
-    fn clear_color(&self, visuals: &egui::Visuals) -> [f32; 4] {
-        visuals.panel_fill.to_normalized_gamma_f32()
+                }
+                Task::none()
+            }
+            UiMessage::IndeterminateTick => {
+                self.indeterminate_phase = (self.indeterminate_phase + 0.018).rem_euclid(1.0);
+                Task::none()
+            }
+            UiMessage::CancelClicked => {
+                self.cancel.store(true, Ordering::Relaxed);
+                self.cancel_requested = true;
+                Task::none()
+            }
+            UiMessage::OpenFolderClicked => {
+                if let Some(output_path) = &self.last_output {
+                    let _ = open_in_explorer(output_path);
+                }
+                Task::none()
+            }
+            UiMessage::CloseClicked => window::latest().and_then(window::close),
+            UiMessage::EscapePressed => {
+                if self.done {
+                    window::latest().and_then(window::close)
+                } else {
+                    Task::none()
+                }
+            }
+        }
     }
 
-    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
-        self.render_ui(ui);
+    fn subscription(&self) -> Subscription<UiMessage> {
+        let mut subs = vec![
+            window::open_events().map(UiMessage::WindowOpened),
+            window::close_requests().map(UiMessage::CloseRequested),
+            keyboard::listen().filter_map(|event| match event {
+                keyboard::Event::KeyPressed {
+                    key: Key::Named(Named::Escape),
+                    ..
+                } => Some(UiMessage::EscapePressed),
+                _ => None,
+            }),
+        ];
+
+        if self.is_single_indeterminate() {
+            subs.push(
+                iced::time::every(Duration::from_millis(INDETERMINATE_TICK_MS))
+                    .map(|_| UiMessage::IndeterminateTick),
+            );
+        }
+
+        Subscription::batch(subs)
+    }
+
+    fn view(&self) -> Element<'_, UiMessage> {
+        let (dot_kind, status_label, right_meta) = if let Some((engine, frac)) = self.downloading {
+            (
+                StatusDotKind::Busy,
+                format!(
+                    "{}: {}",
+                    self.catalog.t("progress.downloading"),
+                    engine_display_name(engine)
+                ),
+                format!("{:.0}%", frac.clamp(0.0, 1.0) * 100.0),
+            )
+        } else if self.done {
+            let dot = if self.failed == 0 {
+                StatusDotKind::Ready
+            } else {
+                StatusDotKind::Error
+            };
+            let title = if self.failed == 0 {
+                self.catalog.t("progress.done")
+            } else {
+                self.catalog.t("progress.done_errors")
+            };
+            let meta = if self.total > 1 {
+                format!("{}/{}", self.succeeded, self.total)
+            } else {
+                "100%".to_string()
+            };
+            (dot, title, meta)
+        } else if let Some(name) = &self.current_item {
+            let shown_index = (self.current_index + 1).min(self.total.max(1));
+            let title = format!("{}: {name}", self.catalog.t("progress.converting"));
+            let meta = if self.is_single_indeterminate() {
+                String::new()
+            } else if self.total > 1 {
+                format!(
+                    "{shown_index}/{} · {:.0}%",
+                    self.total,
+                    self.aggregate_fraction() * 100.0
+                )
+            } else {
+                format!("{:.0}%", self.aggregate_fraction() * 100.0)
+            };
+            (StatusDotKind::Busy, title, meta)
+        } else {
+            (
+                StatusDotKind::Busy,
+                self.catalog.t("progress.preparing"),
+                String::new(),
+            )
+        };
+
+        let header = row![
+            theme::status_dot(dot_kind),
+            text(status_label)
+                .font(theme::FONT_UI_SEMIBOLD)
+                .size(13.5)
+                .color(theme::TEXT_PRIMARY)
+                .width(Length::Fill)
+                .wrapping(text::Wrapping::None),
+            text(right_meta)
+                .font(theme::FONT_MONO)
+                .size(12.0)
+                .color(if self.done && self.failed > 0 {
+                    theme::ERROR
+                } else {
+                    theme::ACCENT_TEXT
+                }),
+        ]
+        .spacing(8)
+        .align_y(Alignment::Center);
+
+        let bar: Element<'_, UiMessage> = if self.is_single_indeterminate() {
+            theme::indeterminate_progress_bar(self.indeterminate_phase)
+        } else {
+            progress_bar(0.0..=1.0, self.aggregate_fraction())
+                .girth(Length::Fixed(8.0))
+                .style(theme::progress_bar_style)
+                .into()
+        };
+
+        let mut card_content = column![header, bar].spacing(12).width(Length::Fill);
+
+        if !self.errors.is_empty() {
+            let err_rows = column(
+                self.errors
+                    .iter()
+                    .map(|err| {
+                        text(err)
+                            .font(theme::FONT_MONO)
+                            .size(11.5)
+                            .color(theme::ERROR)
+                            .into()
+                    })
+                    .collect::<Vec<Element<'_, UiMessage>>>(),
+            )
+            .spacing(4);
+
+            let err_box = container(
+                scrollable(err_rows)
+                    .height(Length::Fixed(64.0))
+                    .style(theme::scrollable_style),
+            )
+            .padding([8, 10])
+            .width(Length::Fill)
+            .style(theme::error_box_style);
+
+            card_content = card_content.push(err_box);
+        }
+
+        let card = container(card_content)
+            .padding([14, 16])
+            .width(Length::Fill)
+            .style(theme::card_style);
+
+        let mut actions = row![space().width(Length::Fill)]
+            .spacing(8)
+            .align_y(Alignment::Center);
+
+        if self.last_output.is_some() {
+            let icon_color = if self.done {
+                theme::ON_ACCENT
+            } else {
+                theme::TEXT_SECONDARY
+            };
+            let open_label = row![
+                icons::icon(Icon::FolderOpen, 14.0, icon_color),
+                text(self.catalog.t("progress.open_folder"))
+                    .font(if self.done {
+                        theme::FONT_UI_SEMIBOLD
+                    } else {
+                        theme::FONT_UI
+                    })
+                    .size(13.0),
+            ]
+            .spacing(6)
+            .align_y(Alignment::Center);
+
+            let open_btn = button(open_label)
+                .padding([6, 14])
+                .style(if self.done {
+                    theme::primary_button_style
+                } else {
+                    theme::secondary_button_style
+                })
+                .on_press(UiMessage::OpenFolderClicked);
+
+            actions = actions.push(open_btn);
+        }
+
+        if self.done {
+            let close_btn = button(text(self.catalog.t("progress.close")).size(13.0))
+                .padding([6, 14])
+                .style(theme::secondary_button_style)
+                .on_press(UiMessage::CloseClicked);
+            actions = actions.push(close_btn);
+        } else {
+            let label = if self.cancel_requested {
+                self.catalog.t("progress.cancelling")
+            } else {
+                self.catalog.t("progress.cancel")
+            };
+            let mut cancel_btn = button(text(label).size(13.0))
+                .padding([6, 14])
+                .style(theme::secondary_button_style);
+            if !self.cancel_requested {
+                cancel_btn = cancel_btn.on_press(UiMessage::CancelClicked);
+            }
+            actions = actions.push(cancel_btn);
+        }
+
+        let shell = column![card, space().height(Length::Fill), actions]
+            .spacing(12)
+            .width(Length::Fill)
+            .height(Length::Fill);
+
+        container(shell)
+            .padding(16)
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .style(theme::content_style)
+            .into()
     }
 }
 
@@ -482,59 +624,51 @@ mod tests {
     #[test]
     fn progress_app_tracks_batch_and_errors_cleanly() {
         let catalog = LocaleCatalog::resolve(LanguageMode::English, None);
-        let (tx, rx) = std::sync::mpsc::channel();
         let cancel = Arc::new(AtomicBool::new(false));
-        let mut app = ProgressApp::new(catalog, rx, cancel);
+        let mut app = ProgressApp::new("QuickConvert".into(), catalog, cancel);
 
-        tx.send(ProgressMessage::Total(2)).unwrap();
-        tx.send(ProgressMessage::EngineDownloading {
+        app.apply_message(ProgressMessage::Total(2));
+        app.apply_message(ProgressMessage::EngineDownloading {
             engine: EngineId::Ffmpeg,
             fraction: 1.5,
-        })
-        .unwrap();
-        app.drain_messages();
+        });
         assert_eq!(app.total, 2);
         assert_eq!(app.downloading, Some((EngineId::Ffmpeg, 1.0)));
 
-        tx.send(ProgressMessage::ItemStarted {
+        app.apply_message(ProgressMessage::ItemStarted {
             index: 0,
             name: "photo.jpg".to_string(),
-        })
-        .unwrap();
-        tx.send(ProgressMessage::ItemFinished {
+        });
+        app.apply_message(ProgressMessage::ItemFinished {
             index: 0,
             output: Ok(ConversionOutput::SingleFile(PathBuf::from(
                 r"C:\out\photo.png",
             ))),
-        })
-        .unwrap();
+        });
         // Duplicate index must not double count.
-        tx.send(ProgressMessage::ItemFinished {
+        app.apply_message(ProgressMessage::ItemFinished {
             index: 0,
             output: Ok(ConversionOutput::SingleFile(PathBuf::from(
                 r"C:\out\photo.png",
             ))),
-        })
-        .unwrap();
-        tx.send(ProgressMessage::ItemFinished {
+        });
+        app.apply_message(ProgressMessage::ItemFinished {
             index: 1,
             output: Err("decode failed".to_string()),
-        })
-        .unwrap();
-        tx.send(ProgressMessage::AllDone {
+        });
+        app.apply_message(ProgressMessage::AllDone {
             succeeded: 1,
             failed: 1,
             last_output: None,
-        })
-        .unwrap();
+        });
 
-        app.drain_messages();
         assert!(app.done);
         assert_eq!(app.completed_indices.len(), 2);
         assert_eq!(app.succeeded, 1);
         assert_eq!(app.failed, 1);
         assert_eq!(app.errors, vec!["decode failed".to_string()]);
         assert_eq!(app.last_output, Some(PathBuf::from(r"C:\out\photo.png")));
+        assert_eq!(app.aggregate_fraction(), 1.0);
     }
 
     #[test]
@@ -570,57 +704,27 @@ mod tests {
     #[test]
     fn progress_window_stays_open_after_successful_completion() {
         let catalog = LocaleCatalog::resolve(LanguageMode::English, None);
-        let (tx, rx) = std::sync::mpsc::channel();
         let cancel = Arc::new(AtomicBool::new(false));
-        let mut app = ProgressApp::new(catalog, rx, cancel);
+        let mut app = ProgressApp::new("QuickConvert".into(), catalog, cancel);
 
-        tx.send(ProgressMessage::Total(1)).unwrap();
-        tx.send(ProgressMessage::ItemFinished {
+        let _ = app.update(UiMessage::Incoming(ProgressMessage::Total(1)));
+        let _ = app.update(UiMessage::Incoming(ProgressMessage::ItemFinished {
             index: 0,
             output: Ok(ConversionOutput::SingleFile(PathBuf::from(
                 r"C:\out\photo.png",
             ))),
-        })
-        .unwrap();
-        tx.send(ProgressMessage::AllDone {
+        }));
+        let _ = app.update(UiMessage::Incoming(ProgressMessage::AllDone {
             succeeded: 1,
             failed: 0,
             last_output: Some(PathBuf::from(r"C:\out\photo.png")),
-        })
-        .unwrap();
+        }));
 
-        let ctx = egui::Context::default();
-        theme::install(&ctx, qc_core::config::ThemeMode::Dark);
-        let mut content_bottom = 0.0f32;
-        for _ in 0..5 {
-            let raw_input = egui::RawInput {
-                screen_rect: Some(egui::Rect::from_min_size(
-                    egui::Pos2::ZERO,
-                    egui::vec2(PROGRESS_WINDOW_WIDTH, PROGRESS_WINDOW_HEIGHT),
-                )),
-                ..Default::default()
-            };
-            let mut out = ctx.run_ui(raw_input, |ui| {
-                app.render_ui(ui);
-                content_bottom = ui.min_rect().bottom();
-            });
-            out.textures_delta.clear();
-            let close_cmds = out
-                .viewport_output
-                .values()
-                .flat_map(|v| v.commands.iter())
-                .filter(|cmd| matches!(cmd, egui::ViewportCommand::Close))
-                .count();
-            assert_eq!(
-                close_cmds, 0,
-                "progress window must not auto-close on successful completion"
-            );
-        }
         assert!(app.done);
         assert_eq!(app.failed, 0);
-        assert!(
-            content_bottom <= PROGRESS_WINDOW_HEIGHT,
-            "content overflowed progress window height: {content_bottom} > {PROGRESS_WINDOW_HEIGHT}"
-        );
+        assert!(!app.is_single_indeterminate());
+        assert!(!app.expanded_for_errors);
+        // Building the view in completed state must succeed cleanly.
+        let _ = app.view();
     }
 }

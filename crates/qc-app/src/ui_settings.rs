@@ -1,37 +1,50 @@
+//! Forged Instrument Settings window built on `iced 0.14` (`tiny-skia`, `svg`, `smol`).
+
+use crate::dwm;
+use crate::icons::{self, Icon};
 use crate::theme::{self, StatusDotKind};
 use crate::{
     format_target_menu_label, sync_context_menu_if_registered, sync_context_menu_registry,
     sync_tray_and_startup,
 };
-use eframe::egui;
-use qc_core::config::{AppConfig, LanguageMode, ThemeMode, VideoPreset, VisibilityMode};
+use iced::futures::channel::mpsc as futures_mpsc;
+use iced::keyboard::{self, key::Named, Key, Modifiers};
+use iced::widget::{
+    button, checkbox, column, container, pick_list, progress_bar, row, scrollable, slider, space,
+    text,
+};
+use iced::{clipboard, window, Alignment, Background, Border, Color, Element, Length, Size, Subscription, Task};
+use qc_core::config::{AppConfig, LanguageMode, VideoPreset, VisibilityMode};
 use qc_core::converter::EngineId;
 use qc_core::format::{
     default_menu_targets, valid_targets, Category, Format, MAX_SUBMENU_ITEMS,
 };
 use qc_core::i18n::LocaleCatalog;
 use qc_engines::{
-    check_for_update, download_and_apply_update, EngineManager, EngineRouter, EngineSpec,
-    EngineStatus, ExternalDownloadState, InstalledOffice, OfficeDetector, ReleaseUpdate,
-    UpdateCheckResult, UpdateLaunchKind, DEFAULT_RELEASES_API_URL,
+    check_for_update, download_and_apply_update, EngineManager, EngineRouter, EngineStatus,
+    ExternalDownloadState, InstalledOffice, OfficeDetector, ReleaseUpdate, UpdateCheckResult,
+    UpdateLaunchKind, CREATE_NO_WINDOW, DEFAULT_RELEASES_API_URL,
 };
 use qc_shell::RegistryMenuManager;
 use std::collections::{BTreeSet, HashMap};
+use std::fmt;
+use std::os::windows::process::CommandExt;
 use std::path::PathBuf;
+use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{self, Receiver, TryRecvError};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use windows_sys::Win32::System::Diagnostics::Debug::MessageBeep;
-use windows_sys::Win32::UI::WindowsAndMessaging::MB_OK;
 
 const EMBEDDED_ICO: &[u8] = include_bytes!("../assets/quickconvert.ico");
+const SETTINGS_WINDOW_WIDTH: f32 = 760.0;
+const SETTINGS_WINDOW_HEIGHT: f32 = 560.0;
+const SIDEBAR_WIDTH: f32 = 192.0;
 const STATUS_INFO_TTL: Duration = Duration::from_secs(4);
 const STATUS_ERROR_TTL: Duration = Duration::from_secs(5);
-const EXTERNAL_POLL_ACTIVE_INTERVAL: Duration = Duration::from_millis(150);
-const EXTERNAL_POLL_IDLE_INTERVAL: Duration = Duration::from_millis(400);
-const MODAL_FLASH_STEP_MS: u128 = 70;
-const MODAL_FLASH_STEPS: u128 = 4;
+const COPIED_FEEDBACK_TTL: Duration = Duration::from_secs(2);
+const EXTERNAL_POLL_ACTIVE_INTERVAL: Duration = Duration::from_millis(200);
+const EXTERNAL_POLL_IDLE_INTERVAL: Duration = Duration::from_millis(500);
+const TIMER_TICK_INTERVAL: Duration = Duration::from_millis(250);
 
 /// Returns the maximum number of format target entries allowed in the context submenu
 /// while respecting Windows Explorer's 16-item cap.
@@ -52,8 +65,8 @@ pub fn validate_menu_selection(
     }
 }
 
-/// Decodes the embedded 32x32 DIB entry from `assets/quickconvert.ico` for window chrome icons.
-pub(crate) fn load_window_icon() -> Option<egui::IconData> {
+/// Decodes the embedded 32x32 DIB entry from `assets/quickconvert.ico` into `(rgba, width, height)`.
+pub(crate) fn load_window_icon_rgba() -> Option<(Vec<u8>, u32, u32)> {
     if EMBEDDED_ICO.len() < 6 {
         return None;
     }
@@ -64,8 +77,16 @@ pub(crate) fn load_window_icon() -> Option<egui::IconData> {
 
     for i in 0..count {
         let entry = &EMBEDDED_ICO[6 + i * 16..6 + (i + 1) * 16];
-        let w = if entry[0] == 0 { 256usize } else { entry[0] as usize };
-        let h = if entry[1] == 0 { 256usize } else { entry[1] as usize };
+        let w = if entry[0] == 0 {
+            256usize
+        } else {
+            entry[0] as usize
+        };
+        let h = if entry[1] == 0 {
+            256usize
+        } else {
+            entry[1] as usize
+        };
         let bytes_in_res = u32::from_le_bytes(entry[8..12].try_into().ok()?) as usize;
         let offset = u32::from_le_bytes(entry[12..16].try_into().ok()?) as usize;
         let end = offset.checked_add(bytes_in_res)?;
@@ -88,48 +109,56 @@ pub(crate) fn load_window_icon() -> Option<egui::IconData> {
                     rgba.push(px[3]);
                 }
             }
-            return Some(egui::IconData {
-                rgba,
-                width: w as u32,
-                height: h as u32,
-            });
+            return Some((rgba, w as u32, h as u32));
         }
     }
     None
 }
 
-/// Opens the `egui` Settings window for configuring QuickConvert.
+/// Decodes the embedded ICO into an `iced::window::Icon`.
+pub(crate) fn load_window_icon() -> Option<window::Icon> {
+    let (rgba, width, height) = load_window_icon_rgba()?;
+    window::icon::from_rgba(rgba, width, height).ok()
+}
+
+/// Opens the Forged Instrument `iced` Settings window for configuring QuickConvert.
 pub fn open_settings_window(config_path: PathBuf) -> Result<(), String> {
     let config = AppConfig::load_from(&config_path);
     let os_locale = LocaleCatalog::detect_windows_locale();
     let catalog = LocaleCatalog::resolve(config.language, os_locale.as_deref());
-    let title = catalog.t("settings.title");
 
-    let mut viewport = egui::ViewportBuilder::default()
-        .with_title(title.clone())
-        .with_inner_size([680.0, 540.0])
-        .with_min_inner_size([560.0, 440.0]);
-    if let Some(icon) = load_window_icon() {
-        viewport = viewport.with_icon(Arc::new(icon));
-    }
+    let boot_cell = Arc::new(Mutex::new(Some((config_path, config, os_locale, catalog))));
 
-    let options = eframe::NativeOptions {
-        viewport,
-        centered: true,
-        persist_window: false,
+    let window_settings = window::Settings {
+        size: Size::new(SETTINGS_WINDOW_WIDTH, SETTINGS_WINDOW_HEIGHT),
+        min_size: Some(Size::new(640.0, 480.0)),
+        position: window::Position::Centered,
+        resizable: true,
+        decorations: true,
+        exit_on_close_request: false,
+        icon: load_window_icon(),
         ..Default::default()
     };
 
-    eframe::run_native(
-        &title,
-        options,
-        Box::new(move |cc| {
-            theme::install(&cc.egui_ctx, config.theme);
-            let mut app = SettingsApp::new(config_path, config, os_locale, catalog);
-            app.start_update_check(cc.egui_ctx.clone());
-            Ok(Box::new(app))
-        }),
+    let boot_cell_clone = Arc::clone(&boot_cell);
+    iced::application(
+        move || {
+            let (config_path, config, os_locale, catalog) = boot_cell_clone
+                .lock()
+                .ok()
+                .and_then(|mut guard| guard.take())
+                .expect("settings boot payload consumed once");
+            (SettingsApp::new(config_path, config, os_locale, catalog), Task::none())
+        },
+        SettingsApp::update,
+        SettingsApp::view,
     )
+    .title(SettingsApp::title)
+    .theme(|_: &SettingsApp| theme::app_theme())
+    .subscription(SettingsApp::subscription)
+    .window(window_settings)
+    .default_font(theme::FONT_UI)
+    .run()
     .map_err(|e| format!("failed to open settings window: {e}"))
 }
 
@@ -141,27 +170,49 @@ enum SettingsTab {
     Engines,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct LanguageOption {
+    mode: LanguageMode,
+    label: String,
+}
+
+impl fmt::Display for LanguageOption {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.label)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct FormatOption(Format);
+
+impl fmt::Display for FormatOption {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{} (.{})", self.0.display_label(), self.0.extension())
+    }
+}
+
+#[derive(Debug, Clone)]
 enum DownloadEvent {
-    Progress(f32),
-    Finished(Result<PathBuf, String>),
+    Progress(EngineId, f32),
+    Finished(EngineId, Result<PathBuf, String>),
 }
 
 struct ActiveDownload {
     fraction: f32,
     cancel: Arc<AtomicBool>,
-    rx: Receiver<DownloadEvent>,
     handle: Option<std::thread::JoinHandle<()>>,
 }
 
-enum UpdateDownloadEvent {
-    Progress(f32),
-    Finished(Result<UpdateLaunchKind, String>),
+#[derive(Debug, Clone)]
+enum UpdateEvent {
+    CheckFinished(Result<UpdateCheckResult, String>),
+    DownloadProgress(f32),
+    DownloadFinished(Result<UpdateLaunchKind, String>),
 }
 
 enum UpdateState {
     Idle,
     Checking {
-        rx: Receiver<Result<UpdateCheckResult, String>>,
         handle: Option<std::thread::JoinHandle<()>>,
     },
     UpToDate,
@@ -170,7 +221,6 @@ enum UpdateState {
         update: ReleaseUpdate,
         fraction: f32,
         cancel: Arc<AtomicBool>,
-        rx: Receiver<UpdateDownloadEvent>,
         handle: Option<std::thread::JoinHandle<()>>,
     },
     Error(String),
@@ -182,8 +232,51 @@ struct StatusBanner {
     expires_at: Instant,
 }
 
+#[derive(Debug, Clone)]
+enum SettingsMsg {
+    WindowOpened(window::Id),
+    CloseRequested(window::Id),
+    SelectTab(SettingsTab),
+    LanguageSelected(LanguageOption),
+    VisibilityChanged(VisibilityMode),
+    ToggleNotifyShort(bool),
+    ToggleProgressShort(bool),
+    ToggleTrayIcon(bool),
+    ToggleLaunchAtStartup(bool),
+    ToggleRecycleOriginal(bool),
+    RegisterMenuNow,
+    UnregisterMenuNow,
+    CheckUpdates,
+    DownloadUpdate(ReleaseUpdate),
+    CancelUpdateDownload,
+    OpenUrl(String),
+    UpdateWorker(UpdateEvent),
+    ToggleCategory(Category, bool),
+    ToggleShowSettingsInMenu(bool),
+    SourceFormatSelected(FormatOption),
+    ToggleTargetFormat(Format, bool),
+    ResetSourceFormatDefaults,
+    ImageQualityChanged(u8),
+    VideoPresetChanged(VideoPreset),
+    AudioBitrateChanged(u16),
+    ToggleUseMsOffice(bool),
+    StartEngineDownload(EngineId),
+    CancelEngineDownload(EngineId),
+    CancelExternalDownload(EngineId),
+    RemoveEngine(EngineId),
+    DownloadWorker(DownloadEvent),
+    ToggleEngineSource(EngineId),
+    CopySourceUrl(String),
+    PollExternalDownloads,
+    ClearExpiredTimers,
+    SaveAndApply,
+    CloseClicked,
+    EscapePressed,
+}
+
 struct SettingsApp {
     config_path: PathBuf,
+    saved_config: AppConfig,
     config: AppConfig,
     os_locale: Option<String>,
     catalog: LocaleCatalog,
@@ -194,11 +287,9 @@ struct SettingsApp {
     installed_office: InstalledOffice,
     downloads: HashMap<EngineId, ActiveDownload>,
     external_downloads: HashMap<EngineId, ExternalDownloadState>,
-    last_external_poll: Instant,
     update_state: UpdateState,
-    inspected_engine_source: Option<EngineSpec>,
+    expanded_engine_source: Option<EngineId>,
     copied_source_url_until: Option<Instant>,
-    source_modal_flash_started: Option<Instant>,
     status_message: Option<StatusBanner>,
 }
 
@@ -215,6 +306,7 @@ impl SettingsApp {
         let installed_office = OfficeDetector::detect_installed();
         Self {
             config_path,
+            saved_config: config.clone(),
             config,
             os_locale,
             catalog,
@@ -225,13 +317,19 @@ impl SettingsApp {
             installed_office,
             downloads: HashMap::new(),
             external_downloads,
-            last_external_poll: Instant::now(),
             update_state: UpdateState::Idle,
-            inspected_engine_source: None,
+            expanded_engine_source: None,
             copied_source_url_until: None,
-            source_modal_flash_started: None,
             status_message: None,
         }
+    }
+
+    fn title(&self) -> String {
+        self.catalog.t("settings.title")
+    }
+
+    fn is_dirty(&self) -> bool {
+        self.config != self.saved_config
     }
 
     fn set_status(&mut self, text: impl Into<String>, is_error: bool) {
@@ -247,122 +345,53 @@ impl SettingsApp {
         });
     }
 
-    fn clear_expired_status(&mut self, now: Instant, ctx: Option<&egui::Context>) {
+    fn clear_expired_timers(&mut self, now: Instant) {
         if let Some(banner) = &self.status_message {
             if now >= banner.expires_at {
                 self.status_message = None;
-            } else if let Some(ctx) = ctx {
-                ctx.request_repaint_after(banner.expires_at.saturating_duration_since(now));
+            }
+        }
+        if let Some(until) = self.copied_source_url_until {
+            if now >= until {
+                self.copied_source_url_until = None;
             }
         }
     }
 
-    fn poll_downloads(&mut self, ctx: &egui::Context) {
-        let mut finished = Vec::new();
-        for (&engine_id, job) in &mut self.downloads {
-            loop {
-                match job.rx.try_recv() {
-                    Ok(DownloadEvent::Progress(frac)) => {
-                        job.fraction = frac.clamp(0.0, 1.0);
-                    }
-                    Ok(DownloadEvent::Finished(res)) => {
-                        finished.push((engine_id, res));
-                        break;
-                    }
-                    Err(TryRecvError::Empty) => break,
-                    Err(TryRecvError::Disconnected) => {
-                        finished.push((
-                            engine_id,
-                            Err("download worker exited unexpectedly".to_string()),
-                        ));
-                        break;
-                    }
-                }
-            }
-        }
-
-        let mut any_installed_changed = false;
-        if !finished.is_empty() {
-            for (engine_id, result) in finished {
-                if let Some(mut dl) = self.downloads.remove(&engine_id) {
-                    if let Some(handle) = dl.handle.take() {
-                        let _ = handle.join();
-                    }
-                }
-                match result {
-                    Ok(_) => {
-                        any_installed_changed = true;
-                        let installed = self.catalog.t("settings.engines.installed");
-                        self.set_status(
-                            format!("{}: {installed}", engine_id_label(engine_id)),
-                            false,
-                        );
-                    }
-                    Err(err) => {
-                        self.set_status(format!("{}: {err}", engine_id_label(engine_id)), true);
-                    }
-                }
-            }
+    fn refresh_external_downloads(&mut self) {
+        let mut latest = self.engine_manager.active_external_downloads();
+        latest.retain(|id, _| !self.downloads.contains_key(id));
+        let some_external_finished = self
+            .external_downloads
+            .keys()
+            .any(|id| !latest.contains_key(id));
+        self.external_downloads = latest;
+        if some_external_finished {
             self.engine_statuses = self.engine_manager.status_all();
-        }
-
-        let poll_interval = if !self.external_downloads.is_empty() {
-            EXTERNAL_POLL_ACTIVE_INTERVAL
-        } else {
-            EXTERNAL_POLL_IDLE_INTERVAL
-        };
-        let now = Instant::now();
-        if now.duration_since(self.last_external_poll) >= poll_interval {
-            self.last_external_poll = now;
-            let mut latest = self.engine_manager.active_external_downloads();
-            // Do not mirror our own in-process downloads as external downloads.
-            latest.retain(|id, _| !self.downloads.contains_key(id));
-            let some_external_finished = self
-                .external_downloads
-                .keys()
-                .any(|id| !latest.contains_key(id));
-            self.external_downloads = latest;
-            if some_external_finished {
-                self.engine_statuses = self.engine_manager.status_all();
-                any_installed_changed = true;
-            }
-        }
-
-        if any_installed_changed {
             sync_context_menu_if_registered(
                 &self.config,
                 &self.catalog,
                 Arc::clone(&self.engine_manager),
             );
         }
-
-        if !self.downloads.is_empty() {
-            ctx.request_repaint_after(Duration::from_millis(60));
-        } else if !self.external_downloads.is_empty() {
-            ctx.request_repaint_after(EXTERNAL_POLL_ACTIVE_INTERVAL);
-        } else if self.active_tab == SettingsTab::Engines {
-            ctx.request_repaint_after(EXTERNAL_POLL_IDLE_INTERVAL);
-        }
     }
 
-    fn start_download(&mut self, engine_id: EngineId, ctx: egui::Context) {
+    fn start_download(&mut self, engine_id: EngineId) -> Task<SettingsMsg> {
         if self.downloads.contains_key(&engine_id) {
-            return;
+            return Task::none();
         }
         let cancel = Arc::new(AtomicBool::new(false));
         let cancel_clone = Arc::clone(&cancel);
         let manager = Arc::clone(&self.engine_manager);
-        let (tx, rx) = mpsc::channel();
+        let (tx, rx) = futures_mpsc::unbounded();
 
         let handle = std::thread::spawn(move || {
             let res = manager
                 .ensure_installed(engine_id, &cancel_clone, &|p| {
-                    let _ = tx.send(DownloadEvent::Progress(p));
-                    ctx.request_repaint();
+                    let _ = tx.unbounded_send(DownloadEvent::Progress(engine_id, p));
                 })
                 .map_err(|e| e.to_string());
-            let _ = tx.send(DownloadEvent::Finished(res));
-            ctx.request_repaint();
+            let _ = tx.unbounded_send(DownloadEvent::Finished(engine_id, res));
         });
 
         self.downloads.insert(
@@ -370,153 +399,59 @@ impl SettingsApp {
             ActiveDownload {
                 fraction: 0.0,
                 cancel,
-                rx,
                 handle: Some(handle),
             },
         );
+
+        Task::run(rx, SettingsMsg::DownloadWorker)
     }
 
-    fn start_update_check(&mut self, ctx: egui::Context) {
+    fn start_update_check(&mut self) -> Task<SettingsMsg> {
         if matches!(
             self.update_state,
             UpdateState::Checking { .. } | UpdateState::Downloading { .. }
         ) {
-            return;
+            return Task::none();
         }
-        let (tx, rx) = mpsc::channel();
+        let (tx, rx) = futures_mpsc::unbounded();
         let current = env!("CARGO_PKG_VERSION").to_string();
         let handle = std::thread::spawn(move || {
             let res = check_for_update(&current, DEFAULT_RELEASES_API_URL)
                 .map_err(|e| e.to_string());
-            let _ = tx.send(res);
-            ctx.request_repaint();
+            let _ = tx.unbounded_send(UpdateEvent::CheckFinished(res));
         });
         self.update_state = UpdateState::Checking {
-            rx,
             handle: Some(handle),
         };
+        Task::run(rx, SettingsMsg::UpdateWorker)
     }
 
-    fn start_update_download(&mut self, update: ReleaseUpdate, ctx: egui::Context) {
+    fn start_update_download(&mut self, update: ReleaseUpdate) -> Task<SettingsMsg> {
         let exe_path = match std::env::current_exe() {
             Ok(p) => p,
             Err(err) => {
                 self.set_status(format!("Failed to locate executable: {err}"), true);
-                return;
+                return Task::none();
             }
         };
         let cancel = Arc::new(AtomicBool::new(false));
         let cancel_clone = Arc::clone(&cancel);
         let update_clone = update.clone();
-        let (tx, rx) = mpsc::channel();
+        let (tx, rx) = futures_mpsc::unbounded();
         let handle = std::thread::spawn(move || {
             let res = download_and_apply_update(&update_clone, &exe_path, &cancel_clone, &|p| {
-                let _ = tx.send(UpdateDownloadEvent::Progress(p));
-                ctx.request_repaint();
+                let _ = tx.unbounded_send(UpdateEvent::DownloadProgress(p));
             })
             .map_err(|e| e.to_string());
-            let _ = tx.send(UpdateDownloadEvent::Finished(res));
-            ctx.request_repaint();
+            let _ = tx.unbounded_send(UpdateEvent::DownloadFinished(res));
         });
         self.update_state = UpdateState::Downloading {
             update,
             fraction: 0.0,
             cancel,
-            rx,
             handle: Some(handle),
         };
-    }
-
-    fn poll_updates(&mut self, ctx: &egui::Context) {
-        let mut next_state: Option<UpdateState> = None;
-        let mut status_err: Option<String> = None;
-        let mut should_close = false;
-
-        match &mut self.update_state {
-            UpdateState::Checking { rx, handle } => match rx.try_recv() {
-                Ok(Ok(UpdateCheckResult::UpToDate { .. })) => {
-                    if let Some(h) = handle.take() {
-                        let _ = h.join();
-                    }
-                    next_state = Some(UpdateState::UpToDate);
-                }
-                Ok(Ok(UpdateCheckResult::Available(update))) => {
-                    if let Some(h) = handle.take() {
-                        let _ = h.join();
-                    }
-                    next_state = Some(UpdateState::Available(update));
-                }
-                Ok(Err(err)) => {
-                    if let Some(h) = handle.take() {
-                        let _ = h.join();
-                    }
-                    next_state = Some(UpdateState::Error(err));
-                }
-                Err(TryRecvError::Disconnected) => {
-                    if let Some(h) = handle.take() {
-                        let _ = h.join();
-                    }
-                    next_state = Some(UpdateState::Error("update checker exited unexpectedly".into()));
-                }
-                Err(TryRecvError::Empty) => {
-                    ctx.request_repaint_after(Duration::from_millis(120));
-                }
-            },
-            UpdateState::Downloading {
-                update,
-                fraction,
-                rx,
-                handle,
-                ..
-            } => {
-                let mut finished: Option<Result<UpdateLaunchKind, String>> = None;
-                loop {
-                    match rx.try_recv() {
-                        Ok(UpdateDownloadEvent::Progress(p)) => {
-                            *fraction = p.clamp(0.0, 1.0);
-                        }
-                        Ok(UpdateDownloadEvent::Finished(res)) => {
-                            finished = Some(res);
-                            break;
-                        }
-                        Err(TryRecvError::Empty) => break,
-                        Err(TryRecvError::Disconnected) => {
-                            finished = Some(Err("update download worker exited unexpectedly".into()));
-                            break;
-                        }
-                    }
-                }
-                if let Some(res) = finished {
-                    if let Some(h) = handle.take() {
-                        let _ = h.join();
-                    }
-                    match res {
-                        Ok(_) => {
-                            should_close = true;
-                            next_state = Some(UpdateState::Idle);
-                        }
-                        Err(err) => {
-                            let u = update.clone();
-                            status_err = Some(format!("Update: {err}"));
-                            next_state = Some(UpdateState::Available(u));
-                        }
-                    }
-                } else {
-                    ctx.request_repaint_after(Duration::from_millis(60));
-                }
-            }
-            _ => {}
-        }
-
-        if let Some(st) = next_state {
-            self.update_state = st;
-        }
-        if let Some(err) = status_err {
-            self.set_status(err, true);
-        }
-        if should_close {
-            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-        }
+        Task::run(rx, SettingsMsg::UpdateWorker)
     }
 
     fn cancel_and_join_downloads(&mut self) {
@@ -535,8 +470,7 @@ impl SettingsApp {
                     let _ = h.join();
                 }
             }
-            UpdateState::Checking { handle, .. } => {
-                // Checking uses a short HTTP timeout; detach cleanly on immediate close.
+            UpdateState::Checking { handle } => {
                 let _ = handle.take();
             }
             _ => {}
@@ -645,11 +579,15 @@ impl SettingsApp {
         }
 
         if let Err(err) = sync_tray_and_startup(&self.config) {
-            self.set_status(format!("Saved config, tray/startup update failed: {err}"), true);
+            self.set_status(
+                format!("Saved config, tray/startup update failed: {err}"),
+                true,
+            );
             return;
         }
 
         self.catalog = new_catalog;
+        self.saved_config = self.config.clone();
         let saved = self.catalog.t("settings.status.saved");
         self.set_status(saved, false);
     }
@@ -683,467 +621,6 @@ impl SettingsApp {
         }
     }
 
-    fn render_general_tab(&mut self, ui: &mut egui::Ui) {
-        let pal = theme::palette(ui);
-
-        theme::sheet_card(ui, |ui| {
-            theme::section_header(ui, &self.catalog.t("settings.general.language"), None);
-            ui.add_space(4.0);
-            ui.radio_value(
-                &mut self.config.language,
-                LanguageMode::English,
-                self.catalog.t("settings.general.lang.english"),
-            );
-            ui.radio_value(
-                &mut self.config.language,
-                LanguageMode::Turkish,
-                self.catalog.t("settings.general.lang.turkish"),
-            );
-            ui.radio_value(
-                &mut self.config.language,
-                LanguageMode::SystemDefault,
-                self.catalog.t("settings.general.lang.system"),
-            );
-
-            theme::subtle_divider(ui);
-
-            ui.horizontal(|ui| {
-                ui.label(
-                    egui::RichText::new(self.catalog.t("settings.general.theme"))
-                        .size(14.0)
-                        .strong()
-                        .color(pal.text_primary),
-                );
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let mut changed = false;
-                    changed |= theme::segmented_choice(
-                        ui,
-                        &mut self.config.theme,
-                        ThemeMode::Dark,
-                        &self.catalog.t("settings.general.theme.dark"),
-                    );
-                    changed |= theme::segmented_choice(
-                        ui,
-                        &mut self.config.theme,
-                        ThemeMode::Light,
-                        &self.catalog.t("settings.general.theme.light"),
-                    );
-                    changed |= theme::segmented_choice(
-                        ui,
-                        &mut self.config.theme,
-                        ThemeMode::System,
-                        &self.catalog.t("settings.general.theme.system"),
-                    );
-                    if changed {
-                        theme::apply_theme_preference(ui.ctx(), self.config.theme);
-                    }
-                });
-            });
-        });
-
-        ui.add_space(10.0);
-
-        theme::sheet_card(ui, |ui| {
-            theme::section_header(ui, &self.catalog.t("settings.general.visibility"), None);
-            ui.add_space(4.0);
-            ui.radio_value(
-                &mut self.config.visibility,
-                VisibilityMode::Silent,
-                self.catalog.t("settings.general.vis.silent"),
-            );
-            ui.indent("vis_silent_short_indent", |ui| {
-                ui.add_enabled(
-                    self.config.visibility == VisibilityMode::Silent,
-                    egui::Checkbox::new(
-                        &mut self.config.notify_on_short_success,
-                        self.catalog.t("settings.general.notify_short"),
-                    ),
-                );
-            });
-            ui.add_space(2.0);
-            ui.radio_value(
-                &mut self.config.visibility,
-                VisibilityMode::TaskbarProgress,
-                self.catalog.t("settings.general.vis.taskbar"),
-            );
-            ui.indent("vis_progress_short_indent", |ui| {
-                ui.add_enabled(
-                    self.config.visibility == VisibilityMode::TaskbarProgress,
-                    egui::Checkbox::new(
-                        &mut self.config.show_progress_on_short,
-                        self.catalog.t("settings.general.progress_short"),
-                    ),
-                );
-            });
-
-            theme::subtle_divider(ui);
-
-            if ui
-                .checkbox(
-                    &mut self.config.show_tray_icon,
-                    self.catalog.t("settings.general.show_tray_icon"),
-                )
-                .changed()
-                && !self.config.show_tray_icon
-            {
-                self.config.launch_at_startup = false;
-            }
-            ui.indent("tray_startup_indent", |ui| {
-                ui.add_enabled(
-                    self.config.show_tray_icon,
-                    egui::Checkbox::new(
-                        &mut self.config.launch_at_startup,
-                        self.catalog.t("settings.general.launch_at_startup"),
-                    ),
-                );
-            });
-
-            theme::subtle_divider(ui);
-
-            ui.checkbox(
-                &mut self.config.recycle_original,
-                self.catalog.t("settings.general.recycle_original"),
-            );
-            ui.indent("recycle_note_indent", |ui| {
-                ui.add(
-                    egui::Label::new(
-                        egui::RichText::new(self.catalog.t("settings.general.recycle_note"))
-                            .small()
-                            .color(pal.text_secondary),
-                    )
-                    .wrap(),
-                );
-            });
-        });
-
-        ui.add_space(10.0);
-
-        let ctx = ui.ctx().clone();
-        let mut req_check = false;
-        let mut req_download: Option<ReleaseUpdate> = None;
-
-        theme::sheet_card(ui, |ui| {
-            theme::section_header(
-                ui,
-                &self.catalog.t("settings.general.shell_integration"),
-                None,
-            );
-            ui.add_space(6.0);
-            ui.horizontal(|ui| {
-                if ui
-                    .button(self.catalog.t("settings.general.register"))
-                    .clicked()
-                {
-                    self.register_menu_now();
-                }
-                if ui
-                    .button(self.catalog.t("settings.general.unregister"))
-                    .clicked()
-                {
-                    self.unregister_menu_now();
-                }
-            });
-
-            theme::subtle_divider(ui);
-
-            let version_badge = format!("v{}", env!("CARGO_PKG_VERSION"));
-            theme::section_header(
-                ui,
-                &self.catalog.t("settings.general.updates_heading"),
-                None,
-            );
-            ui.add_space(2.0);
-            ui.label(
-                egui::RichText::new(format!(
-                    "{}: {version_badge}",
-                    self.catalog.t("settings.general.current_version")
-                ))
-                .small()
-                .color(pal.text_secondary),
-            );
-            ui.add_space(6.0);
-
-            match &self.update_state {
-                UpdateState::Idle => {
-                    if ui
-                        .button(self.catalog.t("settings.general.check_updates"))
-                        .clicked()
-                    {
-                        req_check = true;
-                    }
-                }
-                UpdateState::Checking { .. } => {
-                    ui.horizontal(|ui| {
-                        ui.spinner();
-                        ui.label(
-                            egui::RichText::new(self.catalog.t("settings.general.checking_updates"))
-                                .color(pal.text_secondary),
-                        );
-                    });
-                }
-                UpdateState::UpToDate => {
-                    ui.horizontal(|ui| {
-                        if ui
-                            .button(self.catalog.t("settings.general.check_updates"))
-                            .clicked()
-                        {
-                            req_check = true;
-                        }
-                        theme::status_dot(ui, StatusDotKind::Ready);
-                        ui.label(
-                            egui::RichText::new(self.catalog.t("settings.general.up_to_date"))
-                                .color(pal.text_secondary),
-                        );
-                    });
-                }
-                UpdateState::Available(update) => {
-                    let update_clone = update.clone();
-                    ui.horizontal(|ui| {
-                        theme::status_dot(ui, StatusDotKind::Ready);
-                        ui.label(
-                            egui::RichText::new(format!(
-                                "{}: v{}",
-                                self.catalog.t("settings.general.update_available"),
-                                update_clone.version
-                            ))
-                            .strong()
-                            .color(pal.accent_text),
-                        );
-                    });
-                    ui.add_space(6.0);
-                    ui.horizontal(|ui| {
-                        if theme::primary_button(
-                            ui,
-                            &self.catalog.t("settings.general.update_now"),
-                        )
-                        .clicked()
-                        {
-                            req_download = Some(update_clone.clone());
-                        }
-                        if ui
-                            .button(self.catalog.t("settings.general.check_updates"))
-                            .clicked()
-                        {
-                            req_check = true;
-                        }
-                        ui.hyperlink_to(
-                            self.catalog.t("settings.general.view_release"),
-                            &update_clone.release_url,
-                        );
-                    });
-                }
-                UpdateState::Downloading {
-                    fraction, cancel, ..
-                } => {
-                    ui.horizontal(|ui| {
-                        theme::status_dot(ui, StatusDotKind::Busy);
-                        ui.label(self.catalog.t("settings.general.updating"));
-                        theme::progress_bar(ui, *fraction, Some(180.0), false, true);
-                        if ui.button(self.catalog.t("settings.engines.cancel")).clicked() {
-                            cancel.store(true, Ordering::Relaxed);
-                        }
-                    });
-                }
-                UpdateState::Error(err) => {
-                    let err_text = err.clone();
-                    ui.horizontal(|ui| {
-                        if ui
-                            .button(self.catalog.t("settings.general.check_updates"))
-                            .clicked()
-                        {
-                            req_check = true;
-                        }
-                        theme::status_dot(ui, StatusDotKind::Error);
-                        ui.label(
-                            egui::RichText::new(format!(
-                                "{}: {err_text}",
-                                self.catalog.t("settings.general.update_failed")
-                            ))
-                            .small()
-                            .color(pal.error),
-                        );
-                    });
-                }
-            }
-        });
-
-        if req_check {
-            self.start_update_check(ctx.clone());
-        }
-        if let Some(u) = req_download {
-            self.start_update_download(u, ctx);
-        }
-    }
-
-    fn render_context_menu_tab(&mut self, ui: &mut egui::Ui) {
-        let pal = theme::palette(ui);
-
-        theme::sheet_card(ui, |ui| {
-            theme::section_header(ui, &self.catalog.t("settings.menu.categories"), None);
-            ui.add_space(2.0);
-            ui.add(
-                egui::Label::new(
-                    egui::RichText::new(self.catalog.t("settings.menu.categories_hint"))
-                        .small()
-                        .color(pal.text_secondary),
-                )
-                .wrap(),
-            );
-            ui.add_space(8.0);
-            ui.horizontal_wrapped(|ui| {
-                for (cat, key) in [
-                    (Category::Image, "settings.cat.image"),
-                    (Category::DocumentData, "settings.cat.document"),
-                    (Category::AudioVideo, "settings.cat.audio_video"),
-                    (Category::Archive, "settings.cat.archive"),
-                ] {
-                    let mut enabled = self.config.enabled_categories.contains(&cat);
-                    if ui.checkbox(&mut enabled, self.catalog.t(key)).changed() {
-                        if enabled {
-                            if !self.config.enabled_categories.contains(&cat) {
-                                self.config.enabled_categories.push(cat);
-                            }
-                        } else {
-                            self.config.enabled_categories.retain(|&c| c != cat);
-                        }
-                    }
-                    ui.add_space(6.0);
-                }
-            });
-
-            theme::subtle_divider(ui);
-
-            ui.checkbox(
-                &mut self.config.show_settings_in_menu,
-                self.catalog.t("settings.menu.show_settings"),
-            );
-        });
-
-        ui.add_space(10.0);
-
-        let src = self.selected_source_format;
-        let max_allowed = max_format_targets_allowed(self.config.show_settings_in_menu);
-        let mut current = self.current_targets_for(src);
-        let mut modified = false;
-
-        theme::sheet_card(ui, |ui| {
-            theme::section_header(
-                ui,
-                &self.catalog.t("settings.menu.targets_heading"),
-                None,
-            );
-            ui.add_space(2.0);
-            ui.add(
-                egui::Label::new(
-                    egui::RichText::new(self.catalog.t("settings.menu.cap_hint"))
-                        .small()
-                        .color(pal.text_secondary),
-                )
-                .wrap(),
-            );
-            ui.add_space(8.0);
-
-            ui.horizontal(|ui| {
-                ui.label(self.catalog.t("settings.menu.source_format"));
-                egui::ComboBox::from_id_salt("source_format_combo")
-                    .selected_text(src.display_label())
-                    .show_ui(ui, |ui| {
-                        for &fmt in Format::all() {
-                            ui.selectable_value(
-                                &mut self.selected_source_format,
-                                fmt,
-                                format!("{} (.{})", fmt.display_label(), fmt.extension()),
-                            );
-                        }
-                    });
-
-                if let Some(custom_key) = self.custom_key_for(src) {
-                    if ui
-                        .button(self.catalog.t("settings.menu.reset_format"))
-                        .clicked()
-                    {
-                        self.config.custom_targets.remove(&custom_key);
-                        current = self.current_targets_for(src);
-                    }
-                }
-            });
-
-            if current.len() >= max_allowed {
-                ui.add_space(4.0);
-                ui.label(
-                    egui::RichText::new(self.catalog.t("settings.menu.cap_reached"))
-                        .small()
-                        .color(pal.warning),
-                );
-            }
-
-            theme::subtle_divider(ui);
-
-            let allowed = valid_targets(src);
-            let active_set: BTreeSet<String> = current
-                .iter()
-                .map(|f| f.extension().to_string())
-                .collect();
-            let router = EngineRouter::with_installed_office(
-                self.config.use_ms_office,
-                self.installed_office,
-                Arc::clone(&self.engine_manager),
-            );
-            let target_labels: Vec<(Format, String)> = allowed
-                .iter()
-                .map(|&dst| {
-                    let missing = self.missing_engine_for_ui(&router, src, dst);
-                    (dst, format_target_menu_label(missing, &self.catalog, dst))
-                })
-                .collect();
-            let has_engine_hint = target_labels
-                .iter()
-                .any(|(dst, label)| label.len() > dst.display_label().len());
-            let cols = if has_engine_hint { 2 } else { 4 };
-
-            egui::Grid::new(("target_formats_grid", src, cols))
-                .num_columns(cols)
-                .spacing([18.0, 7.0])
-                .show(ui, |ui| {
-                    for (idx, (dst, label)) in target_labels.iter().enumerate() {
-                        let dst = *dst;
-                        let mut checked = active_set.contains(dst.extension());
-                        let can_toggle = checked || current.len() < max_allowed;
-                        if ui
-                            .add_enabled(can_toggle, egui::Checkbox::new(&mut checked, label))
-                            .changed()
-                        {
-                            if checked {
-                                let mut candidate = current.clone();
-                                if !candidate.contains(&dst) {
-                                    candidate.push(dst);
-                                }
-                                if validate_menu_selection(
-                                    &candidate,
-                                    self.config.show_settings_in_menu,
-                                )
-                                .is_ok()
-                                {
-                                    current = candidate;
-                                    modified = true;
-                                }
-                            } else {
-                                current.retain(|&f| f != dst);
-                                modified = true;
-                            }
-                        }
-                        if (idx + 1) % cols == 0 {
-                            ui.end_row();
-                        }
-                    }
-                });
-        });
-
-        if modified {
-            self.set_targets_for(src, current);
-        }
-    }
-
     fn missing_engine_for_ui(
         &self,
         router: &EngineRouter,
@@ -1166,681 +643,1519 @@ impl SettingsApp {
         }
     }
 
-    fn render_quality_tab(&mut self, ui: &mut egui::Ui) {
-        let pal = theme::palette(ui);
-
-        theme::sheet_card(ui, |ui| {
-            theme::section_header(ui, &self.catalog.t("settings.quality.image"), None);
-            ui.add_space(2.0);
-            ui.add(
-                egui::Label::new(
-                    egui::RichText::new(self.catalog.t("settings.quality.image_hint"))
-                        .small()
-                        .color(pal.text_secondary),
-                )
-                .wrap(),
-            );
-            ui.add_space(8.0);
-            theme::slider(ui, &mut self.config.quality.image_quality, 1..=100, "%");
-        });
-
-        ui.add_space(10.0);
-
-        theme::sheet_card(ui, |ui| {
-            theme::section_header(ui, &self.catalog.t("settings.quality.video"), None);
-            ui.add_space(2.0);
-            ui.add(
-                egui::Label::new(
-                    egui::RichText::new(self.catalog.t("settings.quality.video_hint"))
-                        .small()
-                        .color(pal.text_secondary),
-                )
-                .wrap(),
-            );
-            ui.add_space(8.0);
-            ui.horizontal(|ui| {
-                theme::segmented_choice(
-                    ui,
-                    &mut self.config.quality.video_preset,
-                    VideoPreset::Fast,
-                    &self.catalog.t("settings.quality.video.fast"),
-                );
-                theme::segmented_choice(
-                    ui,
-                    &mut self.config.quality.video_preset,
-                    VideoPreset::Balanced,
-                    &self.catalog.t("settings.quality.video.balanced"),
-                );
-                theme::segmented_choice(
-                    ui,
-                    &mut self.config.quality.video_preset,
-                    VideoPreset::High,
-                    &self.catalog.t("settings.quality.video.high"),
-                );
-            });
-        });
-
-        ui.add_space(10.0);
-
-        theme::sheet_card(ui, |ui| {
-            theme::section_header(ui, &self.catalog.t("settings.quality.audio"), None);
-            ui.add_space(2.0);
-            ui.add(
-                egui::Label::new(
-                    egui::RichText::new(self.catalog.t("settings.quality.audio_hint"))
-                        .small()
-                        .color(pal.text_secondary),
-                )
-                .wrap(),
-            );
-            ui.add_space(8.0);
-            ui.horizontal(|ui| {
-                for kbps in [128u16, 192u16, 320u16] {
-                    theme::segmented_choice(
-                        ui,
-                        &mut self.config.quality.audio_bitrate_kbps,
-                        kbps,
-                        &format!("{kbps} kbps"),
-                    );
+    fn update(&mut self, message: SettingsMsg) -> Task<SettingsMsg> {
+        match message {
+            SettingsMsg::WindowOpened(id) => dwm::apply_dark_titlebar(id),
+            SettingsMsg::CloseRequested(id) => {
+                self.cancel_and_join_downloads();
+                window::close(id)
+            }
+            SettingsMsg::SelectTab(tab) => {
+                self.active_tab = tab;
+                if tab == SettingsTab::Engines {
+                    self.refresh_external_downloads();
                 }
-            });
-        });
-    }
-
-    fn render_engines_tab(&mut self, ui: &mut egui::Ui) {
-        let pal = theme::palette(ui);
-
-        theme::compact_card(ui, |ui| {
-            ui.horizontal(|ui| {
-                theme::status_dot(ui, StatusDotKind::Ready);
-                ui.label(
-                    egui::RichText::new(self.catalog.t("settings.engines.tier1_heading"))
-                        .size(14.5)
-                        .strong()
-                        .color(pal.text_primary),
-                );
-            });
-            ui.add_space(2.0);
-            ui.add(
-                egui::Label::new(
-                    egui::RichText::new(self.catalog.t("settings.engines.tier1_explain"))
-                        .small()
-                        .color(pal.text_secondary),
-                )
-                .wrap(),
-            );
-
-            theme::subtle_divider(ui);
-
-            ui.label(
-                egui::RichText::new(self.catalog.t("settings.engines.office_heading"))
-                    .size(14.5)
-                    .strong()
-                    .color(pal.text_primary),
-            );
-            ui.add_space(2.0);
-            ui.add(
-                egui::Label::new(
-                    egui::RichText::new(self.catalog.t("settings.engines.tier2_explain"))
-                        .small()
-                        .color(pal.text_secondary),
-                )
-                .wrap(),
-            );
-            ui.add_space(4.0);
-            ui.checkbox(
-                &mut self.config.use_ms_office,
-                self.catalog.t("settings.engines.use_office"),
-            );
-            ui.add_space(2.0);
-            ui.horizontal_wrapped(|ui| {
-                for (name_key, detected) in [
-                    ("settings.engines.office_word", self.installed_office.word),
-                    ("settings.engines.office_excel", self.installed_office.excel),
-                    ("settings.engines.office_ppt", self.installed_office.powerpoint),
-                ] {
-                    let status_key = if detected {
-                        "settings.engines.available"
-                    } else {
-                        "settings.engines.not_detected"
+                Task::none()
+            }
+            SettingsMsg::LanguageSelected(opt) => {
+                self.config.language = opt.mode;
+                Task::none()
+            }
+            SettingsMsg::VisibilityChanged(mode) => {
+                self.config.visibility = mode;
+                Task::none()
+            }
+            SettingsMsg::ToggleNotifyShort(v) => {
+                self.config.notify_on_short_success = v;
+                Task::none()
+            }
+            SettingsMsg::ToggleProgressShort(v) => {
+                self.config.show_progress_on_short = v;
+                Task::none()
+            }
+            SettingsMsg::ToggleTrayIcon(v) => {
+                self.config.show_tray_icon = v;
+                if !v {
+                    self.config.launch_at_startup = false;
+                }
+                Task::none()
+            }
+            SettingsMsg::ToggleLaunchAtStartup(v) => {
+                if self.config.show_tray_icon {
+                    self.config.launch_at_startup = v;
+                }
+                Task::none()
+            }
+            SettingsMsg::ToggleRecycleOriginal(v) => {
+                self.config.recycle_original = v;
+                Task::none()
+            }
+            SettingsMsg::RegisterMenuNow => {
+                self.register_menu_now();
+                Task::none()
+            }
+            SettingsMsg::UnregisterMenuNow => {
+                self.unregister_menu_now();
+                Task::none()
+            }
+            SettingsMsg::CheckUpdates => self.start_update_check(),
+            SettingsMsg::DownloadUpdate(update) => self.start_update_download(update),
+            SettingsMsg::CancelUpdateDownload => {
+                if let UpdateState::Downloading { cancel, .. } = &self.update_state {
+                    cancel.store(true, Ordering::Relaxed);
+                }
+                Task::none()
+            }
+            SettingsMsg::OpenUrl(url) => {
+                if let Err(err) = open_url_in_browser(&url) {
+                    self.set_status(format!("Failed to open browser: {err}"), true);
+                }
+                Task::none()
+            }
+            SettingsMsg::UpdateWorker(ev) => match ev {
+                UpdateEvent::CheckFinished(res) => {
+                    if let UpdateState::Checking { handle } = &mut self.update_state {
+                        if let Some(h) = handle.take() {
+                            let _ = h.join();
+                        }
+                    }
+                    self.update_state = match res {
+                        Ok(UpdateCheckResult::UpToDate { .. }) => UpdateState::UpToDate,
+                        Ok(UpdateCheckResult::Available(update)) => UpdateState::Available(update),
+                        Err(err) => UpdateState::Error(err),
                     };
-                    theme::status_dot(
-                        ui,
-                        if detected {
-                            StatusDotKind::Ready
-                        } else {
-                            StatusDotKind::NotInstalled
-                        },
-                    );
-                    ui.label(
-                        egui::RichText::new(format!(
-                            "{}: {}",
-                            self.catalog.t(name_key),
-                            self.catalog.t(status_key)
-                        ))
-                        .small()
-                        .color(if detected {
-                            pal.text_primary
-                        } else {
-                            pal.text_secondary
-                        }),
-                    );
-                    ui.add_space(8.0);
+                    Task::none()
                 }
-            });
-        });
-
-        ui.add_space(10.0);
-        theme::section_header(ui, &self.catalog.t("settings.engines.tier3_heading"), None);
-        ui.add_space(2.0);
-        ui.add(
-            egui::Label::new(
-                egui::RichText::new(self.catalog.t("settings.engines.tier3_explain"))
-                    .small()
-                    .color(pal.text_secondary),
-            )
-            .wrap(),
-        );
-        ui.add_space(6.0);
-
-        let mut download_req: Option<EngineId> = None;
-        let mut remove_req: Option<EngineId> = None;
-        let mut cancel_external_req: Option<EngineId> = None;
-        let mut inspect_source_req: Option<EngineSpec> = None;
-        let ctx = ui.ctx().clone();
-
-        for status in &self.engine_statuses {
-            let local_dl = self.downloads.get(&status.spec.id);
-            let ext_dl = self.external_downloads.get(&status.spec.id);
-            let is_downloading = local_dl.is_some() || ext_dl.is_some();
-
-            theme::compact_card(ui, |ui| {
-                ui.horizontal_top(|ui| {
-                    let controls_w = if is_downloading { 220.0 } else { 104.0 };
-                    let text_w = (ui.available_width() - controls_w).max(180.0);
-
-                    let text_resp = ui.allocate_ui_with_layout(
-                        egui::vec2(text_w, 0.0),
-                        egui::Layout::top_down(egui::Align::Min),
-                        |ui| {
-                            ui.set_max_width(text_w);
-                            let dot_kind = if is_downloading {
-                                StatusDotKind::Busy
-                            } else if status.installed {
-                                StatusDotKind::Ready
-                            } else {
-                                StatusDotKind::NotInstalled
+                UpdateEvent::DownloadProgress(p) => {
+                    if let UpdateState::Downloading { fraction, .. } = &mut self.update_state {
+                        *fraction = p.clamp(0.0, 1.0);
+                    }
+                    Task::none()
+                }
+                UpdateEvent::DownloadFinished(res) => {
+                    let prev_update = match &mut self.update_state {
+                        UpdateState::Downloading { update, handle, .. } => {
+                            if let Some(h) = handle.take() {
+                                let _ = h.join();
+                            }
+                            Some(update.clone())
+                        }
+                        _ => None,
+                    };
+                    match res {
+                        Ok(_) => {
+                            self.update_state = UpdateState::Idle;
+                            window::latest().and_then(window::close)
+                        }
+                        Err(err) => {
+                            self.set_status(format!("Update: {err}"), true);
+                            self.update_state = match prev_update {
+                                Some(u) => UpdateState::Available(u),
+                                None => UpdateState::Idle,
                             };
-                            ui.horizontal(|ui| {
-                                theme::status_dot(ui, dot_kind);
-                                ui.label(
-                                    egui::RichText::new(format!(
-                                        "{} (v{})",
-                                        status.spec.display_name, status.spec.version
-                                    ))
-                                    .strong()
-                                    .color(pal.text_primary),
-                                );
-                            });
-                            if let Some(desc_key) = engine_description_key(status.spec.id) {
-                                ui.add_space(2.0);
-                                ui.add(
-                                    egui::Label::new(
-                                        egui::RichText::new(self.catalog.t(desc_key))
-                                            .small()
-                                            .color(pal.text_secondary),
-                                    )
-                                    .wrap(),
-                                );
-                                ui.add_space(2.0);
-                            }
-                            let state_text = if local_dl.is_none() && ext_dl.is_some() {
-                                format!(
-                                    "{} | {}",
-                                    self.catalog.t("settings.engines.downloading_external"),
-                                    status.spec.license
-                                )
-                            } else if status.installed {
-                                format!(
-                                    "{} — {} | {}",
-                                    self.catalog.t("settings.engines.installed"),
-                                    format_bytes(status.disk_bytes),
-                                    status.spec.license
-                                )
-                            } else {
-                                format!(
-                                    "{} (~{} MB) | {}",
-                                    self.catalog.t("settings.engines.not_installed"),
-                                    status.spec.approx_size_mb,
-                                    status.spec.license
-                                )
-                            };
-                            let state_color = if is_downloading {
-                                pal.warning
-                            } else if status.installed {
-                                pal.accent_text
-                            } else {
-                                pal.text_secondary
-                            };
-                            ui.horizontal_wrapped(|ui| {
-                                ui.label(
-                                    egui::RichText::new(state_text)
-                                        .small()
-                                        .color(state_color),
-                                );
-                                let source_btn = ui
-                                    .add(
-                                        egui::Button::new(
-                                            egui::RichText::new(
-                                                self.catalog.t("settings.engines.source"),
-                                            )
-                                            .small()
-                                            .color(pal.accent_text),
-                                        )
-                                        .fill(pal.accent_soft)
-                                        .stroke(egui::Stroke::new(1.0, pal.accent_soft_border))
-                                        .corner_radius(egui::CornerRadius::same(4))
-                                        .min_size(egui::vec2(0.0, 20.0)),
-                                    )
-                                    .on_hover_text(&status.spec.url);
-                                if source_btn.clicked() {
-                                    inspect_source_req = Some(status.spec.clone());
-                                }
-                            });
-                        },
-                    );
-
-                    let card_h = text_resp
-                        .response
-                        .rect
-                        .height()
-                        .max(ui.spacing().interact_size.y);
-                    let right_w = ui.available_width().max(0.0);
-                    ui.allocate_ui_with_layout(
-                        egui::vec2(right_w, card_h),
-                        egui::Layout::right_to_left(egui::Align::Center),
-                        |ui| {
-                            if let Some(dl) = local_dl {
-                                if ui
-                                    .button(self.catalog.t("settings.engines.cancel"))
-                                    .clicked()
-                                {
-                                    dl.cancel.store(true, Ordering::Relaxed);
-                                }
-                                theme::progress_bar(ui, dl.fraction, Some(140.0), false, true);
-                            } else if let Some(ext) = ext_dl {
-                                if ui
-                                    .button(self.catalog.t("settings.engines.cancel"))
-                                    .clicked()
-                                {
-                                    cancel_external_req = Some(status.spec.id);
-                                }
-                                theme::progress_bar(ui, ext.fraction, Some(140.0), false, true);
-                            } else if status.installed {
-                                if ui
-                                    .button(self.catalog.t("settings.engines.remove"))
-                                    .clicked()
-                                {
-                                    remove_req = Some(status.spec.id);
-                                }
-                            } else if ui
-                                .button(self.catalog.t("settings.engines.download"))
-                                .clicked()
-                            {
-                                download_req = Some(status.spec.id);
-                            }
-                        },
-                    );
-                });
-            });
-            ui.add_space(6.0);
-        }
-
-        if let Some(spec) = inspect_source_req {
-            self.inspected_engine_source = Some(spec);
-            self.copied_source_url_until = None;
-            self.source_modal_flash_started = None;
-        }
-        if let Some(engine_id) = download_req {
-            self.start_download(engine_id, ctx);
-        }
-        if let Some(engine_id) = cancel_external_req {
-            if let Err(err) = self.engine_manager.request_external_cancel(engine_id) {
-                self.set_status(format!("Cancel failed: {err}"), true);
-            }
-        }
-        if let Some(engine_id) = remove_req {
-            match self.engine_manager.remove_engine(engine_id) {
-                Ok(()) => {
-                    self.engine_statuses = self.engine_manager.status_all();
-                    self.status_message = None;
-                    sync_context_menu_if_registered(
-                        &self.config,
-                        &self.catalog,
-                        Arc::clone(&self.engine_manager),
-                    );
-                }
-                Err(err) => {
-                    self.set_status(format!("Remove failed: {err}"), true);
-                }
-            }
-        }
-    }
-
-    fn render_engine_source_modal(&mut self, ctx: &egui::Context) {
-        let Some(spec) = self.inspected_engine_source.clone() else {
-            return;
-        };
-
-        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
-            self.inspected_engine_source = None;
-            self.copied_source_url_until = None;
-            self.source_modal_flash_started = None;
-            return;
-        }
-
-        let now = Instant::now();
-        let show_copied = match self.copied_source_url_until {
-            Some(until) if now < until => {
-                ctx.request_repaint_after(until.saturating_duration_since(now));
-                true
-            }
-            Some(_) => {
-                self.copied_source_url_until = None;
-                false
-            }
-            None => false,
-        };
-
-        // Full-window modal backdrop on Order::Middle blocks interaction with the main window.
-        let screen_rect = ctx.content_rect();
-        let dark_mode = ctx.global_style().visuals.dark_mode;
-        let pal = theme::Palette::for_dark_mode(dark_mode);
-        let scrim = egui::Color32::from_black_alpha(if dark_mode { 115 } else { 60 });
-        let mut clicked_outside = false;
-        egui::Area::new(egui::Id::unique("engine_source_backdrop"))
-            .order(egui::Order::Middle)
-            .fixed_pos(screen_rect.min)
-            .show(ctx, |ui| {
-                let resp = ui.allocate_response(screen_rect.size(), egui::Sense::click_and_drag());
-                ui.painter().rect_filled(screen_rect, 0.0, scrim);
-                if resp.hovered() && ctx.input(|i| i.pointer.any_pressed()) {
-                    clicked_outside = true;
-                }
-            });
-
-        if clicked_outside {
-            self.source_modal_flash_started = Some(now);
-            play_modal_attention_beep();
-        }
-
-        let flash_on = match modal_flash_phase(self.source_modal_flash_started, now) {
-            Some(on) => {
-                ctx.request_repaint_after(Duration::from_millis(20));
-                on
-            }
-            None => {
-                self.source_modal_flash_started = None;
-                false
-            }
-        };
-
-        let base_frame = egui::Frame::window(&ctx.global_style()).inner_margin(0);
-        let window_frame = if flash_on {
-            base_frame.stroke(egui::Stroke::new(1.5, pal.accent))
-        } else {
-            base_frame
-        };
-
-        let mut close_clicked = false;
-        let mut copy_clicked = false;
-        let modal_w = (screen_rect.width() - 48.0).clamp(320.0, 480.0);
-        let title = format!(
-            "{} — {}",
-            spec.display_name,
-            self.catalog.t("settings.engines.source_title")
-        );
-
-        egui::Window::new(&title)
-            .order(egui::Order::Foreground)
-            .title_bar(false)
-            .frame(window_frame)
-            .collapsible(false)
-            .resizable(false)
-            .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
-            .min_width(modal_w)
-            .default_width(modal_w)
-            .max_width(modal_w)
-            .show(ctx, |ui| {
-                let pal = theme::palette(ui);
-                let prev_y_spacing = ui.spacing().item_spacing.y;
-                ui.spacing_mut().item_spacing.y = 0.0;
-
-                // Custom modal header bar so the close button has crisp hover feedback and exact alignment.
-                let header_fill = if flash_on {
-                    pal.control_hover
-                } else {
-                    pal.header_bg
-                };
-                egui::Frame::new()
-                    .fill(header_fill)
-                    .corner_radius(egui::CornerRadius {
-                        nw: 8,
-                        ne: 8,
-                        sw: 0,
-                        se: 0,
-                    })
-                    .inner_margin(egui::Margin::symmetric(14, 9))
-                    .show(ui, |ui| {
-                        ui.set_width(ui.available_width());
-                        ui.horizontal(|ui| {
-                            ui.label(
-                                egui::RichText::new(&title)
-                                    .size(14.5)
-                                    .strong()
-                                    .color(pal.text_primary),
-                            );
-                            ui.with_layout(
-                                egui::Layout::right_to_left(egui::Align::Center),
-                                |ui| {
-                                    let (btn_rect, btn_resp) = ui.allocate_exact_size(
-                                        egui::vec2(24.0, 24.0),
-                                        egui::Sense::click(),
-                                    );
-                                    let btn_resp =
-                                        btn_resp.on_hover_cursor(egui::CursorIcon::PointingHand);
-                                    let hovered = btn_resp.hovered();
-                                    let pressed = btn_resp.is_pointer_button_down_on();
-                                    let painter = ui.painter();
-                                    if hovered || pressed {
-                                        painter.rect(
-                                            btn_rect,
-                                            egui::CornerRadius::same(5),
-                                            pal.error_bg,
-                                            egui::Stroke::new(1.0, pal.error_border),
-                                            egui::StrokeKind::Inside,
-                                        );
-                                    }
-                                    let x_rect = btn_rect.shrink(7.0);
-                                    let x_stroke = if hovered || pressed {
-                                        egui::Stroke::new(1.6, pal.error)
-                                    } else {
-                                        egui::Stroke::new(1.3, pal.text_secondary)
-                                    };
-                                    painter.line_segment(
-                                        [x_rect.left_top(), x_rect.right_bottom()],
-                                        x_stroke,
-                                    );
-                                    painter.line_segment(
-                                        [x_rect.right_top(), x_rect.left_bottom()],
-                                        x_stroke,
-                                    );
-                                    if btn_resp.clicked() {
-                                        close_clicked = true;
-                                    }
-                                },
-                            );
-                        });
-                    });
-
-                let (div_rect, _) = ui.allocate_exact_size(
-                    egui::vec2(ui.available_width(), 1.0),
-                    egui::Sense::hover(),
-                );
-                ui.painter().line_segment(
-                    [div_rect.left_center(), div_rect.right_center()],
-                    egui::Stroke::new(1.0, if flash_on { pal.accent } else { pal.divider }),
-                );
-
-                egui::Frame::new()
-                    .inner_margin(egui::Margin::symmetric(14, 12))
-                    .show(ui, |ui| {
-                        ui.spacing_mut().item_spacing.y = prev_y_spacing;
-                        ui.set_width(ui.available_width());
-
-                        ui.label(
-                            egui::RichText::new(self.catalog.t("settings.engines.source_url"))
-                                .small()
-                                .strong()
-                                .color(pal.text_primary),
-                        );
-                        ui.add_space(3.0);
-                        egui::Frame::new()
-                            .fill(pal.shell_bg)
-                            .stroke(egui::Stroke::new(1.0, pal.border))
-                            .corner_radius(egui::CornerRadius::same(6))
-                            .inner_margin(egui::Margin::symmetric(8, 6))
-                            .show(ui, |ui| {
-                                ui.set_width(ui.available_width());
-                                ui.add(
-                                    egui::Label::new(
-                                        egui::RichText::new(&spec.url)
-                                            .monospace()
-                                            .size(11.5)
-                                            .color(pal.text_primary),
-                                    )
-                                    .wrap()
-                                    .selectable(true),
-                                );
-                            });
-
-                        ui.add_space(8.0);
-                        ui.label(
-                            egui::RichText::new(self.catalog.t("settings.engines.source_sha256"))
-                                .small()
-                                .strong()
-                                .color(pal.text_primary),
-                        );
-                        ui.add_space(3.0);
-                        egui::Frame::new()
-                            .fill(pal.shell_bg)
-                            .stroke(egui::Stroke::new(1.0, pal.border))
-                            .corner_radius(egui::CornerRadius::same(6))
-                            .inner_margin(egui::Margin::symmetric(8, 6))
-                            .show(ui, |ui| {
-                                ui.set_width(ui.available_width());
-                                ui.add(
-                                    egui::Label::new(
-                                        egui::RichText::new(&spec.sha256)
-                                            .monospace()
-                                            .size(11.5)
-                                            .color(pal.text_secondary),
-                                    )
-                                    .wrap()
-                                    .selectable(true),
-                                );
-                            });
-
-                        ui.add_space(10.0);
-                        ui.horizontal(|ui| {
-                            if ui
-                                .button(self.catalog.t("settings.engines.open_in_browser"))
-                                .clicked()
-                            {
-                                ui.ctx().open_url(egui::OpenUrl::new_tab(&spec.url));
-                            }
-                            if ui
-                                .button(self.catalog.t("settings.engines.copy_link"))
-                                .clicked()
-                            {
-                                ui.ctx().copy_text(spec.url.clone());
-                                copy_clicked = true;
-                            }
-                            if show_copied {
-                                ui.label(
-                                    egui::RichText::new(self.catalog.t("settings.engines.copied"))
-                                        .small()
-                                        .color(pal.accent_text),
-                                );
-                            }
-                            ui.with_layout(
-                                egui::Layout::right_to_left(egui::Align::Center),
-                                |ui| {
-                                    if ui.button(self.catalog.t("settings.close")).clicked() {
-                                        close_clicked = true;
-                                    }
-                                },
-                            );
-                        });
-                    });
-            });
-
-        if copy_clicked {
-            self.copied_source_url_until = Some(Instant::now() + Duration::from_secs(2));
-        }
-        if close_clicked {
-            self.inspected_engine_source = None;
-            self.copied_source_url_until = None;
-            self.source_modal_flash_started = None;
-        }
-    }
-
-    fn render_bottom_actions(&mut self, ui: &mut egui::Ui) -> (egui::Rect, egui::Rect) {
-        let pal = theme::palette(ui);
-        let row_h = ui.spacing().interact_size.y.max(28.0);
-        let row_w = ui.available_width().max(0.0);
-        ui.allocate_ui_with_layout(
-            egui::vec2(row_w, row_h),
-            egui::Layout::right_to_left(egui::Align::Center),
-            |ui| {
-                let close_resp = ui.add(
-                    egui::Button::new(self.catalog.t("settings.close"))
-                        .min_size(egui::vec2(0.0, 28.0)),
-                );
-                if close_resp.clicked() {
-                    ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
-                }
-                let save_resp =
-                    theme::primary_button(ui, &self.catalog.t("settings.save_apply"));
-                if save_resp.clicked() {
-                    self.save_and_apply();
-                }
-
-                if let Some(banner) = &self.status_message {
-                    let remaining_w = ui.available_width().max(0.0);
-                    if remaining_w > 0.0 {
-                        ui.allocate_ui_with_layout(
-                            egui::vec2(remaining_w, row_h),
-                            egui::Layout::left_to_right(egui::Align::Center),
-                            |ui| {
-                                ui.set_max_width(remaining_w);
-                                let text = egui::RichText::new(&banner.text)
-                                    .size(12.0)
-                                    .color(if banner.is_error {
-                                        pal.error
-                                    } else {
-                                        pal.accent_text
-                                    });
-                                ui.add(egui::Label::new(text).truncate());
-                            },
-                        );
+                            Task::none()
+                        }
                     }
                 }
-
-                (close_resp.rect, save_resp.rect)
             },
+            SettingsMsg::ToggleCategory(cat, enabled) => {
+                if enabled {
+                    if !self.config.enabled_categories.contains(&cat) {
+                        self.config.enabled_categories.push(cat);
+                    }
+                } else {
+                    self.config.enabled_categories.retain(|&c| c != cat);
+                }
+                Task::none()
+            }
+            SettingsMsg::ToggleShowSettingsInMenu(v) => {
+                self.config.show_settings_in_menu = v;
+                Task::none()
+            }
+            SettingsMsg::SourceFormatSelected(opt) => {
+                self.selected_source_format = opt.0;
+                Task::none()
+            }
+            SettingsMsg::ToggleTargetFormat(dst, checked) => {
+                let src = self.selected_source_format;
+                let mut current = self.current_targets_for(src);
+                if checked {
+                    if !current.contains(&dst) {
+                        let mut candidate = current.clone();
+                        candidate.push(dst);
+                        if validate_menu_selection(&candidate, self.config.show_settings_in_menu)
+                            .is_ok()
+                        {
+                            self.set_targets_for(src, candidate);
+                        }
+                    }
+                } else {
+                    current.retain(|&f| f != dst);
+                    self.set_targets_for(src, current);
+                }
+                Task::none()
+            }
+            SettingsMsg::ResetSourceFormatDefaults => {
+                let src = self.selected_source_format;
+                if let Some(custom_key) = self.custom_key_for(src) {
+                    self.config.custom_targets.remove(&custom_key);
+                }
+                Task::none()
+            }
+            SettingsMsg::ImageQualityChanged(q) => {
+                self.config.quality.image_quality = q.clamp(1, 100);
+                Task::none()
+            }
+            SettingsMsg::VideoPresetChanged(preset) => {
+                self.config.quality.video_preset = preset;
+                Task::none()
+            }
+            SettingsMsg::AudioBitrateChanged(kbps) => {
+                self.config.quality.audio_bitrate_kbps = kbps;
+                Task::none()
+            }
+            SettingsMsg::ToggleUseMsOffice(v) => {
+                self.config.use_ms_office = v;
+                Task::none()
+            }
+            SettingsMsg::StartEngineDownload(id) => self.start_download(id),
+            SettingsMsg::CancelEngineDownload(id) => {
+                if let Some(dl) = self.downloads.get(&id) {
+                    dl.cancel.store(true, Ordering::Relaxed);
+                }
+                Task::none()
+            }
+            SettingsMsg::CancelExternalDownload(id) => {
+                if let Err(err) = self.engine_manager.request_external_cancel(id) {
+                    self.set_status(format!("Cancel failed: {err}"), true);
+                }
+                Task::none()
+            }
+            SettingsMsg::RemoveEngine(id) => {
+                match self.engine_manager.remove_engine(id) {
+                    Ok(()) => {
+                        self.engine_statuses = self.engine_manager.status_all();
+                        self.status_message = None;
+                        sync_context_menu_if_registered(
+                            &self.config,
+                            &self.catalog,
+                            Arc::clone(&self.engine_manager),
+                        );
+                    }
+                    Err(err) => {
+                        self.set_status(format!("Remove failed: {err}"), true);
+                    }
+                }
+                Task::none()
+            }
+            SettingsMsg::DownloadWorker(ev) => match ev {
+                DownloadEvent::Progress(id, frac) => {
+                    if let Some(dl) = self.downloads.get_mut(&id) {
+                        dl.fraction = frac.clamp(0.0, 1.0);
+                    }
+                    Task::none()
+                }
+                DownloadEvent::Finished(id, result) => {
+                    if let Some(mut dl) = self.downloads.remove(&id) {
+                        if let Some(handle) = dl.handle.take() {
+                            let _ = handle.join();
+                        }
+                    }
+                    self.engine_statuses = self.engine_manager.status_all();
+                    match result {
+                        Ok(_) => {
+                            let installed = self.catalog.t("settings.engines.installed");
+                            self.set_status(format!("{}: {installed}", engine_id_label(id)), false);
+                            sync_context_menu_if_registered(
+                                &self.config,
+                                &self.catalog,
+                                Arc::clone(&self.engine_manager),
+                            );
+                        }
+                        Err(err) => {
+                            self.set_status(format!("{}: {err}", engine_id_label(id)), true);
+                        }
+                    }
+                    Task::none()
+                }
+            },
+            SettingsMsg::ToggleEngineSource(id) => {
+                if self.expanded_engine_source == Some(id) {
+                    self.expanded_engine_source = None;
+                    self.copied_source_url_until = None;
+                } else {
+                    self.expanded_engine_source = Some(id);
+                    self.copied_source_url_until = None;
+                }
+                Task::none()
+            }
+            SettingsMsg::CopySourceUrl(url) => {
+                self.copied_source_url_until = Some(Instant::now() + COPIED_FEEDBACK_TTL);
+                clipboard::write(url)
+            }
+            SettingsMsg::PollExternalDownloads => {
+                self.refresh_external_downloads();
+                Task::none()
+            }
+            SettingsMsg::ClearExpiredTimers => {
+                self.clear_expired_timers(Instant::now());
+                Task::none()
+            }
+            SettingsMsg::SaveAndApply => {
+                self.save_and_apply();
+                Task::none()
+            }
+            SettingsMsg::CloseClicked => {
+                self.cancel_and_join_downloads();
+                window::latest().and_then(window::close)
+            }
+            SettingsMsg::EscapePressed => {
+                if self.expanded_engine_source.is_some() {
+                    self.expanded_engine_source = None;
+                    self.copied_source_url_until = None;
+                    Task::none()
+                } else {
+                    self.cancel_and_join_downloads();
+                    window::latest().and_then(window::close)
+                }
+            }
+        }
+    }
+
+    fn subscription(&self) -> Subscription<SettingsMsg> {
+        let mut subs = vec![
+            window::open_events().map(SettingsMsg::WindowOpened),
+            window::close_requests().map(SettingsMsg::CloseRequested),
+            keyboard::listen().filter_map(|event| match event {
+                keyboard::Event::KeyPressed { key, modifiers, .. } => {
+                    if modifiers.contains(Modifiers::CTRL) {
+                        if let Key::Character(c) = &key {
+                            if c.eq_ignore_ascii_case("s") {
+                                return Some(SettingsMsg::SaveAndApply);
+                            }
+                        }
+                    }
+                    if matches!(key, Key::Named(Named::Escape)) {
+                        return Some(SettingsMsg::EscapePressed);
+                    }
+                    None
+                }
+                _ => None,
+            }),
+        ];
+
+        if self.status_message.is_some() || self.copied_source_url_until.is_some() {
+            subs.push(
+                iced::time::every(TIMER_TICK_INTERVAL).map(|_| SettingsMsg::ClearExpiredTimers),
+            );
+        }
+
+        if !self.external_downloads.is_empty() {
+            subs.push(
+                iced::time::every(EXTERNAL_POLL_ACTIVE_INTERVAL)
+                    .map(|_| SettingsMsg::PollExternalDownloads),
+            );
+        } else if self.active_tab == SettingsTab::Engines {
+            subs.push(
+                iced::time::every(EXTERNAL_POLL_IDLE_INTERVAL)
+                    .map(|_| SettingsMsg::PollExternalDownloads),
+            );
+        }
+
+        Subscription::batch(subs)
+    }
+
+    fn view(&self) -> Element<'_, SettingsMsg> {
+        let sidebar = self.view_sidebar();
+        let page_content = match self.active_tab {
+            SettingsTab::General => self.view_general_tab(),
+            SettingsTab::ContextMenu => self.view_context_menu_tab(),
+            SettingsTab::Quality => self.view_quality_tab(),
+            SettingsTab::Engines => self.view_engines_tab(),
+        };
+
+        let main_scroll = scrollable(
+            container(page_content)
+                .padding([20, 24])
+                .width(Length::Fill),
         )
-        .inner
+        .height(Length::Fill)
+        .width(Length::Fill)
+        .style(theme::scrollable_style);
+
+        let right_pane = container(column![
+            main_scroll,
+            theme::hairline_horizontal(),
+            self.view_footer(),
+        ])
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .style(theme::content_style);
+
+        row![sidebar, theme::hairline_vertical(), right_pane]
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .into()
+    }
+
+    fn view_sidebar(&self) -> Element<'_, SettingsMsg> {
+        let nav_items = [
+            (SettingsTab::General, Icon::Sliders, "settings.tab.general"),
+            (
+                SettingsTab::ContextMenu,
+                Icon::ListTree,
+                "settings.tab.menu",
+            ),
+            (SettingsTab::Quality, Icon::Gauge, "settings.tab.quality"),
+            (SettingsTab::Engines, Icon::Cpu, "settings.tab.engines"),
+        ];
+
+        let mut nav_col = column![]
+            .spacing(4)
+            .padding(iced::padding::top(16).left(10).right(10));
+        for (tab, icon_kind, key) in nav_items {
+            let selected = self.active_tab == tab;
+            let icon_color = if selected {
+                theme::ACCENT_TEXT
+            } else {
+                theme::TEXT_MUTED
+            };
+
+            let indicator = container(space().width(Length::Fixed(2.0)).height(Length::Fixed(16.0)))
+                .width(Length::Fixed(2.0))
+                .height(Length::Fixed(16.0))
+                .style(move |_t| container::Style {
+                    background: if selected {
+                        Some(Background::Color(theme::ACCENT))
+                    } else {
+                        None
+                    },
+                    border: Border {
+                        radius: 1.0.into(),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                });
+
+            let row_body = row![
+                indicator,
+                icons::icon(icon_kind, 15.0, icon_color),
+                text(self.catalog.t(key))
+                    .font(if selected {
+                        theme::FONT_UI_SEMIBOLD
+                    } else {
+                        theme::FONT_UI
+                    })
+                    .size(13.0),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center);
+
+            let nav_btn = button(row_body)
+                .width(Length::Fill)
+                .padding([8, 10])
+                .style(theme::nav_row_style(selected))
+                .on_press(SettingsMsg::SelectTab(tab));
+
+            nav_col = nav_col.push(nav_btn);
+        }
+
+        let mut bottom_row = row![
+            text(format!("v{}", env!("CARGO_PKG_VERSION")))
+                .font(theme::FONT_MONO)
+                .size(11.5)
+                .color(theme::TEXT_MUTED),
+        ]
+        .spacing(8)
+        .align_y(Alignment::Center);
+
+        if let UpdateState::Available(update) = &self.update_state {
+            let pill = button(
+                row![
+                    theme::status_dot(StatusDotKind::Ready),
+                    text(format!("v{}", update.version))
+                        .font(theme::FONT_MONO)
+                        .size(11.5)
+                        .color(theme::ACCENT_TEXT),
+                ]
+                .spacing(6)
+                .align_y(Alignment::Center),
+            )
+            .padding([3, 8])
+            .style(theme::accent_pill_button_style)
+            .on_press(SettingsMsg::SelectTab(SettingsTab::General));
+
+            bottom_row = bottom_row.push(space().width(Length::Fill)).push(pill);
+        }
+
+        let bottom_bar = container(bottom_row)
+            .padding([0, 16])
+            .width(Length::Fill)
+            .height(Length::Fixed(52.0))
+            .align_y(Alignment::Center);
+
+        container(column![
+            nav_col,
+            space().height(Length::Fill),
+            theme::hairline_horizontal(),
+            bottom_bar
+        ])
+        .width(Length::Fixed(SIDEBAR_WIDTH))
+        .height(Length::Fill)
+        .style(theme::sidebar_style)
+        .into()
+    }
+
+    fn view_footer(&self) -> Element<'_, SettingsMsg> {
+        let left: Element<'_, SettingsMsg> = if let Some(banner) = &self.status_message {
+            row![
+                theme::status_dot(if banner.is_error {
+                    StatusDotKind::Error
+                } else {
+                    StatusDotKind::Ready
+                }),
+                text(&banner.text)
+                    .size(12.0)
+                    .color(if banner.is_error {
+                        theme::ERROR
+                    } else {
+                        theme::ACCENT_TEXT
+                    })
+                    .wrapping(text::Wrapping::None),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center)
+            .into()
+        } else if self.is_dirty() {
+            row![
+                theme::status_dot(StatusDotKind::Busy),
+                text(self.catalog.t("settings.unsaved_changes"))
+                    .size(12.0)
+                    .color(theme::WARNING),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center)
+            .into()
+        } else {
+            space().width(Length::Shrink).into()
+        };
+
+        let close_btn = button(text(self.catalog.t("settings.close")).size(13.0))
+            .padding([6, 14])
+            .style(theme::secondary_button_style)
+            .on_press(SettingsMsg::CloseClicked);
+
+        let save_btn = button(
+            row![
+                text(self.catalog.t("settings.save_apply"))
+                    .font(theme::FONT_UI_SEMIBOLD)
+                    .size(13.0),
+                text("Ctrl+S")
+                    .font(theme::FONT_MONO)
+                    .size(10.5)
+                    .color(Color {
+                        r: theme::ON_ACCENT.r,
+                        g: theme::ON_ACCENT.g,
+                        b: theme::ON_ACCENT.b,
+                        a: 0.72,
+                    }),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center),
+        )
+        .padding([6, 14])
+        .style(theme::primary_button_style)
+        .on_press(SettingsMsg::SaveAndApply);
+
+        let bar = row![
+            container(left)
+                .width(Length::Fill)
+                .clip(true)
+                .align_y(Alignment::Center),
+            close_btn,
+            save_btn,
+        ]
+        .spacing(8)
+        .align_y(Alignment::Center);
+
+        container(bar)
+            .padding([10, 20])
+            .width(Length::Fill)
+            .height(Length::Fixed(52.0))
+            .align_y(Alignment::Center)
+            .style(theme::footer_style)
+            .into()
+    }
+
+    fn view_page_title<'a>(&self, title: String) -> Element<'a, SettingsMsg> {
+        text(title)
+            .font(theme::FONT_UI_SEMIBOLD)
+            .size(18.0)
+            .color(theme::TEXT_PRIMARY)
+            .into()
+    }
+
+    fn view_general_tab(&self) -> Element<'_, SettingsMsg> {
+        // Card 1: Language
+        let lang_options = vec![
+            LanguageOption {
+                mode: LanguageMode::English,
+                label: self.catalog.t("settings.general.lang.english"),
+            },
+            LanguageOption {
+                mode: LanguageMode::Turkish,
+                label: self.catalog.t("settings.general.lang.turkish"),
+            },
+            LanguageOption {
+                mode: LanguageMode::SystemDefault,
+                label: self.catalog.t("settings.general.lang.system"),
+            },
+        ];
+        let selected_lang = lang_options
+            .iter()
+            .find(|o| o.mode == self.config.language)
+            .cloned();
+
+        let lang_card = container(
+            row![
+                text(self.catalog.t("settings.general.language"))
+                    .font(theme::FONT_UI_SEMIBOLD)
+                    .size(14.0)
+                    .color(theme::TEXT_PRIMARY)
+                    .width(Length::Fill),
+                pick_list(lang_options, selected_lang, SettingsMsg::LanguageSelected)
+                    .width(Length::Fixed(280.0))
+                    .padding([6, 10])
+                    .text_size(13.0)
+                    .style(theme::pick_list_style)
+                    .menu_style(theme::pick_list_menu_style),
+            ]
+            .spacing(12)
+            .align_y(Alignment::Center),
+        )
+        .padding([14, 16])
+        .width(Length::Fill)
+        .style(theme::card_style);
+
+        // Card 2: Visibility, Tray, Recycle
+        let is_silent = self.config.visibility == VisibilityMode::Silent;
+        let vis_silent_btn = button(
+            text(self.catalog.t("settings.general.vis.silent"))
+                .font(if is_silent {
+                    theme::FONT_UI_SEMIBOLD
+                } else {
+                    theme::FONT_UI
+                })
+                .size(12.5),
+        )
+        .padding([6, 12])
+        .style(theme::segmented_button_style(is_silent))
+        .on_press(SettingsMsg::VisibilityChanged(VisibilityMode::Silent));
+
+        let vis_taskbar_btn = button(
+            text(self.catalog.t("settings.general.vis.taskbar"))
+                .font(if !is_silent {
+                    theme::FONT_UI_SEMIBOLD
+                } else {
+                    theme::FONT_UI
+                })
+                .size(12.5),
+        )
+        .padding([6, 12])
+        .style(theme::segmented_button_style(!is_silent))
+        .on_press(SettingsMsg::VisibilityChanged(
+            VisibilityMode::TaskbarProgress,
+        ));
+
+        let short_checkbox: Element<'_, SettingsMsg> = if is_silent {
+            checkbox(self.config.notify_on_short_success)
+                .label(self.catalog.t("settings.general.notify_short"))
+                .text_size(13.0)
+                .size(16.0)
+                .style(theme::checkbox_style)
+                .on_toggle(SettingsMsg::ToggleNotifyShort)
+                .into()
+        } else {
+            checkbox(self.config.show_progress_on_short)
+                .label(self.catalog.t("settings.general.progress_short"))
+                .text_size(13.0)
+                .size(16.0)
+                .style(theme::checkbox_style)
+                .on_toggle(SettingsMsg::ToggleProgressShort)
+                .into()
+        };
+
+        let tray_cb = checkbox(self.config.show_tray_icon)
+            .label(self.catalog.t("settings.general.show_tray_icon"))
+            .text_size(13.0)
+            .size(16.0)
+            .style(theme::checkbox_style)
+            .on_toggle(SettingsMsg::ToggleTrayIcon);
+
+        let mut startup_cb = checkbox(self.config.launch_at_startup)
+            .label(self.catalog.t("settings.general.launch_at_startup"))
+            .text_size(13.0)
+            .size(16.0)
+            .style(theme::checkbox_style);
+        if self.config.show_tray_icon {
+            startup_cb = startup_cb.on_toggle(SettingsMsg::ToggleLaunchAtStartup);
+        }
+
+        let recycle_cb = checkbox(self.config.recycle_original)
+            .label(self.catalog.t("settings.general.recycle_original"))
+            .text_size(13.0)
+            .size(16.0)
+            .style(theme::checkbox_style)
+            .on_toggle(SettingsMsg::ToggleRecycleOriginal);
+
+        let behavior_card = container(
+            column![
+                text(self.catalog.t("settings.general.visibility"))
+                    .font(theme::FONT_UI_SEMIBOLD)
+                    .size(14.0)
+                    .color(theme::TEXT_PRIMARY),
+                row![vis_silent_btn, vis_taskbar_btn].spacing(8),
+                container(short_checkbox).padding(iced::padding::top(2).left(4)),
+                theme::hairline_horizontal(),
+                tray_cb,
+                container(startup_cb).padding(iced::padding::left(24)),
+                theme::hairline_horizontal(),
+                recycle_cb,
+                container(
+                    text(self.catalog.t("settings.general.recycle_note"))
+                        .size(12.0)
+                        .color(theme::TEXT_SECONDARY)
+                )
+                .padding(iced::padding::left(24)),
+            ]
+            .spacing(10),
+        )
+        .padding([14, 16])
+        .width(Length::Fill)
+        .style(theme::card_style);
+
+        // Card 3: Shell integration + Updates
+        let shell_row = row![
+            button(text(self.catalog.t("settings.general.register")).size(13.0))
+                .padding([6, 12])
+                .style(theme::secondary_button_style)
+                .on_press(SettingsMsg::RegisterMenuNow),
+            button(text(self.catalog.t("settings.general.unregister")).size(13.0))
+                .padding([6, 12])
+                .style(theme::secondary_button_style)
+                .on_press(SettingsMsg::UnregisterMenuNow),
+        ]
+        .spacing(8);
+
+        let update_body: Element<'_, SettingsMsg> = match &self.update_state {
+            UpdateState::Idle => button(
+                row![
+                    icons::icon(Icon::Refresh, 14.0, theme::TEXT_SECONDARY),
+                    text(self.catalog.t("settings.general.check_updates")).size(13.0),
+                ]
+                .spacing(6)
+                .align_y(Alignment::Center),
+            )
+            .padding([6, 12])
+            .style(theme::secondary_button_style)
+            .on_press(SettingsMsg::CheckUpdates)
+            .into(),
+            UpdateState::Checking { .. } => row![
+                theme::status_dot(StatusDotKind::Busy),
+                text(self.catalog.t("settings.general.checking_updates"))
+                    .size(13.0)
+                    .color(theme::TEXT_SECONDARY),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center)
+            .into(),
+            UpdateState::UpToDate => row![
+                button(text(self.catalog.t("settings.general.check_updates")).size(13.0))
+                    .padding([6, 12])
+                    .style(theme::secondary_button_style)
+                    .on_press(SettingsMsg::CheckUpdates),
+                theme::status_dot(StatusDotKind::Ready),
+                text(self.catalog.t("settings.general.up_to_date"))
+                    .size(13.0)
+                    .color(theme::TEXT_SECONDARY),
+            ]
+            .spacing(10)
+            .align_y(Alignment::Center)
+            .into(),
+            UpdateState::Available(update) => {
+                let u = update.clone();
+                column![
+                    row![
+                        theme::status_dot(StatusDotKind::Ready),
+                        text(format!(
+                            "{}: v{}",
+                            self.catalog.t("settings.general.update_available"),
+                            u.version
+                        ))
+                        .font(theme::FONT_UI_SEMIBOLD)
+                        .size(13.0)
+                        .color(theme::ACCENT_TEXT),
+                    ]
+                    .spacing(8)
+                    .align_y(Alignment::Center),
+                    row![
+                        button(
+                            row![
+                                icons::icon(Icon::Download, 14.0, theme::ON_ACCENT),
+                                text(self.catalog.t("settings.general.update_now"))
+                                    .font(theme::FONT_UI_SEMIBOLD)
+                                    .size(13.0),
+                            ]
+                            .spacing(6)
+                            .align_y(Alignment::Center),
+                        )
+                        .padding([6, 14])
+                        .style(theme::primary_button_style)
+                        .on_press(SettingsMsg::DownloadUpdate(u.clone())),
+                        button(text(self.catalog.t("settings.general.check_updates")).size(13.0))
+                            .padding([6, 12])
+                            .style(theme::secondary_button_style)
+                            .on_press(SettingsMsg::CheckUpdates),
+                        button(
+                            row![
+                                text(self.catalog.t("settings.general.view_release")).size(12.5),
+                                icons::icon(Icon::ExternalLink, 13.0, theme::ACCENT_TEXT),
+                            ]
+                            .spacing(4)
+                            .align_y(Alignment::Center),
+                        )
+                        .padding([6, 8])
+                        .style(theme::link_button_style)
+                        .on_press(SettingsMsg::OpenUrl(u.release_url)),
+                    ]
+                    .spacing(8)
+                    .align_y(Alignment::Center),
+                ]
+                .spacing(8)
+                .into()
+            }
+            UpdateState::Downloading { fraction, .. } => row![
+                theme::status_dot(StatusDotKind::Busy),
+                text(self.catalog.t("settings.general.updating"))
+                    .size(13.0)
+                    .color(theme::TEXT_PRIMARY),
+                progress_bar(0.0..=1.0, *fraction)
+                    .length(Length::Fixed(160.0))
+                    .girth(Length::Fixed(7.0))
+                    .style(theme::progress_bar_style),
+                text(format!("{:.0}%", fraction * 100.0))
+                    .font(theme::FONT_MONO)
+                    .size(12.0)
+                    .color(theme::ACCENT_TEXT),
+                button(text(self.catalog.t("settings.engines.cancel")).size(12.5))
+                    .padding([4, 10])
+                    .style(theme::secondary_button_style)
+                    .on_press(SettingsMsg::CancelUpdateDownload),
+            ]
+            .spacing(10)
+            .align_y(Alignment::Center)
+            .into(),
+            UpdateState::Error(err) => row![
+                button(text(self.catalog.t("settings.general.check_updates")).size(13.0))
+                    .padding([6, 12])
+                    .style(theme::secondary_button_style)
+                    .on_press(SettingsMsg::CheckUpdates),
+                theme::status_dot(StatusDotKind::Error),
+                text(format!(
+                    "{}: {err}",
+                    self.catalog.t("settings.general.update_failed")
+                ))
+                .size(12.0)
+                .color(theme::ERROR),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center)
+            .into(),
+        };
+
+        let system_card = container(
+            column![
+                text(self.catalog.t("settings.general.shell_integration"))
+                    .font(theme::FONT_UI_SEMIBOLD)
+                    .size(14.0)
+                    .color(theme::TEXT_PRIMARY),
+                shell_row,
+                theme::hairline_horizontal(),
+                row![
+                    text(self.catalog.t("settings.general.updates_heading"))
+                        .font(theme::FONT_UI_SEMIBOLD)
+                        .size(14.0)
+                        .color(theme::TEXT_PRIMARY)
+                        .width(Length::Fill),
+                    text(format!(
+                        "{}: v{}",
+                        self.catalog.t("settings.general.current_version"),
+                        env!("CARGO_PKG_VERSION")
+                    ))
+                    .font(theme::FONT_MONO)
+                    .size(12.0)
+                    .color(theme::TEXT_MUTED),
+                ]
+                .align_y(Alignment::Center),
+                update_body,
+            ]
+            .spacing(10),
+        )
+        .padding([14, 16])
+        .width(Length::Fill)
+        .style(theme::card_style);
+
+        column![
+            self.view_page_title(self.catalog.t("settings.tab.general")),
+            lang_card,
+            behavior_card,
+            system_card,
+        ]
+        .spacing(14)
+        .width(Length::Fill)
+        .into()
+    }
+
+    fn view_context_menu_tab(&self) -> Element<'_, SettingsMsg> {
+        let cat_pair = |left: (Category, &str), right: (Category, &str)| {
+            let mk = |(cat, key): (Category, &str)| -> Element<'_, SettingsMsg> {
+                let checked = self.config.enabled_categories.contains(&cat);
+                checkbox(checked)
+                    .label(self.catalog.t(key))
+                    .text_size(13.0)
+                    .size(16.0)
+                    .width(Length::Fill)
+                    .style(theme::checkbox_style)
+                    .on_toggle(move |v| SettingsMsg::ToggleCategory(cat, v))
+                    .into()
+            };
+            row![mk(left), mk(right)].spacing(16).width(Length::Fill)
+        };
+
+        let categories_card = container(
+            column![
+                text(self.catalog.t("settings.menu.categories"))
+                    .font(theme::FONT_UI_SEMIBOLD)
+                    .size(14.0)
+                    .color(theme::TEXT_PRIMARY),
+                text(self.catalog.t("settings.menu.categories_hint"))
+                    .size(12.0)
+                    .color(theme::TEXT_SECONDARY),
+                column![
+                    cat_pair(
+                        (Category::Image, "settings.cat.image"),
+                        (Category::DocumentData, "settings.cat.document")
+                    ),
+                    cat_pair(
+                        (Category::AudioVideo, "settings.cat.audio_video"),
+                        (Category::Archive, "settings.cat.archive")
+                    ),
+                ]
+                .spacing(8),
+                theme::hairline_horizontal(),
+                checkbox(self.config.show_settings_in_menu)
+                    .label(self.catalog.t("settings.menu.show_settings"))
+                    .text_size(13.0)
+                    .size(16.0)
+                    .style(theme::checkbox_style)
+                    .on_toggle(SettingsMsg::ToggleShowSettingsInMenu),
+            ]
+            .spacing(10),
+        )
+        .padding([14, 16])
+        .width(Length::Fill)
+        .style(theme::card_style);
+
+        // Card 2: Per-format target matrix
+        let src = self.selected_source_format;
+        let max_allowed = max_format_targets_allowed(self.config.show_settings_in_menu);
+        let current = self.current_targets_for(src);
+        let at_cap = current.len() >= max_allowed;
+
+        let all_formats: Vec<FormatOption> = Format::all().iter().copied().map(FormatOption).collect();
+
+        let mut picker_row = row![
+            text(self.catalog.t("settings.menu.source_format"))
+                .size(13.0)
+                .color(theme::TEXT_SECONDARY),
+            pick_list(
+                all_formats,
+                Some(FormatOption(src)),
+                SettingsMsg::SourceFormatSelected
+            )
+            .width(Length::Fixed(180.0))
+            .padding([5, 10])
+            .text_size(13.0)
+            .style(theme::pick_list_style)
+            .menu_style(theme::pick_list_menu_style),
+        ]
+        .spacing(10)
+        .align_y(Alignment::Center);
+
+        if self.custom_key_for(src).is_some() {
+            picker_row = picker_row.push(
+                button(text(self.catalog.t("settings.menu.reset_format")).size(12.5))
+                    .padding([5, 10])
+                    .style(theme::secondary_button_style)
+                    .on_press(SettingsMsg::ResetSourceFormatDefaults),
+            );
+        }
+
+        let allowed = valid_targets(src);
+        let active_set: BTreeSet<String> = current
+            .iter()
+            .map(|f| f.extension().to_string())
+            .collect();
+        let router = EngineRouter::with_installed_office(
+            self.config.use_ms_office,
+            self.installed_office,
+            Arc::clone(&self.engine_manager),
+        );
+        let target_labels: Vec<(Format, String)> = allowed
+            .iter()
+            .map(|&dst| {
+                let missing = self.missing_engine_for_ui(&router, src, dst);
+                (dst, format_target_menu_label(missing, &self.catalog, dst))
+            })
+            .collect();
+        let has_engine_hint = target_labels
+            .iter()
+            .any(|(dst, label)| label.len() > dst.display_label().len());
+        let cols = if has_engine_hint { 2 } else { 3 };
+
+        let mut grid_col = column![].spacing(8).width(Length::Fill);
+        for chunk in target_labels.chunks(cols) {
+            let mut r = row![].spacing(12).width(Length::Fill);
+            for (dst, label) in chunk {
+                let dst = *dst;
+                let checked = active_set.contains(dst.extension());
+                let can_toggle = checked || !at_cap;
+                let mut cb = checkbox(checked)
+                    .label(label.clone())
+                    .text_size(12.5)
+                    .size(15.0)
+                    .width(Length::Fill)
+                    .style(theme::checkbox_style);
+                if can_toggle {
+                    cb = cb.on_toggle(move |v| SettingsMsg::ToggleTargetFormat(dst, v));
+                }
+                r = r.push(cb);
+            }
+            for _ in chunk.len()..cols {
+                r = r.push(space().width(Length::Fill));
+            }
+            grid_col = grid_col.push(r);
+        }
+
+        let mut targets_col = column![
+            text(self.catalog.t("settings.menu.targets_heading"))
+                .font(theme::FONT_UI_SEMIBOLD)
+                .size(14.0)
+                .color(theme::TEXT_PRIMARY),
+            text(self.catalog.t("settings.menu.cap_hint"))
+                .size(12.0)
+                .color(theme::TEXT_SECONDARY),
+            picker_row,
+        ]
+        .spacing(10);
+
+        if at_cap {
+            targets_col = targets_col.push(
+                text(self.catalog.t("settings.menu.cap_reached"))
+                    .size(12.0)
+                    .color(theme::WARNING),
+            );
+        }
+
+        targets_col = targets_col
+            .push(theme::hairline_horizontal())
+            .push(grid_col);
+
+        let targets_card = container(targets_col)
+            .padding([14, 16])
+            .width(Length::Fill)
+            .style(theme::card_style);
+
+        column![
+            self.view_page_title(self.catalog.t("settings.tab.menu")),
+            categories_card,
+            targets_card,
+        ]
+        .spacing(14)
+        .width(Length::Fill)
+        .into()
+    }
+
+    fn view_quality_tab(&self) -> Element<'_, SettingsMsg> {
+        let image_card = container(
+            column![
+                row![
+                    text(self.catalog.t("settings.quality.image"))
+                        .font(theme::FONT_UI_SEMIBOLD)
+                        .size(14.0)
+                        .color(theme::TEXT_PRIMARY)
+                        .width(Length::Fill),
+                    text(format!("{}%", self.config.quality.image_quality))
+                        .font(theme::FONT_MONO)
+                        .size(13.0)
+                        .color(theme::ACCENT_TEXT),
+                ]
+                .align_y(Alignment::Center),
+                text(self.catalog.t("settings.quality.image_hint"))
+                    .size(12.0)
+                    .color(theme::TEXT_SECONDARY),
+                slider(
+                    1..=100,
+                    self.config.quality.image_quality,
+                    SettingsMsg::ImageQualityChanged,
+                )
+                .style(theme::slider_style)
+                .width(Length::Fill),
+            ]
+            .spacing(10),
+        )
+        .padding([14, 16])
+        .width(Length::Fill)
+        .style(theme::card_style);
+
+        let video_choices = [
+            (VideoPreset::Fast, "settings.quality.video.fast"),
+            (VideoPreset::Balanced, "settings.quality.video.balanced"),
+            (VideoPreset::High, "settings.quality.video.high"),
+        ];
+        let mut video_row = row![].spacing(8);
+        for (preset, key) in video_choices {
+            let selected = self.config.quality.video_preset == preset;
+            video_row = video_row.push(
+                button(
+                    text(self.catalog.t(key))
+                        .font(if selected {
+                            theme::FONT_UI_SEMIBOLD
+                        } else {
+                            theme::FONT_UI
+                        })
+                        .size(13.0),
+                )
+                .padding([6, 16])
+                .style(theme::segmented_button_style(selected))
+                .on_press(SettingsMsg::VideoPresetChanged(preset)),
+            );
+        }
+
+        let video_card = container(
+            column![
+                text(self.catalog.t("settings.quality.video"))
+                    .font(theme::FONT_UI_SEMIBOLD)
+                    .size(14.0)
+                    .color(theme::TEXT_PRIMARY),
+                text(self.catalog.t("settings.quality.video_hint"))
+                    .size(12.0)
+                    .color(theme::TEXT_SECONDARY),
+                video_row,
+            ]
+            .spacing(10),
+        )
+        .padding([14, 16])
+        .width(Length::Fill)
+        .style(theme::card_style);
+
+        let mut audio_row = row![].spacing(8);
+        for kbps in [128u16, 192u16, 320u16] {
+            let selected = self.config.quality.audio_bitrate_kbps == kbps;
+            audio_row = audio_row.push(
+                button(
+                    text(format!("{kbps} kbps"))
+                        .font(theme::FONT_MONO)
+                        .size(12.5),
+                )
+                .padding([6, 14])
+                .style(theme::segmented_button_style(selected))
+                .on_press(SettingsMsg::AudioBitrateChanged(kbps)),
+            );
+        }
+
+        let audio_card = container(
+            column![
+                text(self.catalog.t("settings.quality.audio"))
+                    .font(theme::FONT_UI_SEMIBOLD)
+                    .size(14.0)
+                    .color(theme::TEXT_PRIMARY),
+                text(self.catalog.t("settings.quality.audio_hint"))
+                    .size(12.0)
+                    .color(theme::TEXT_SECONDARY),
+                audio_row,
+            ]
+            .spacing(10),
+        )
+        .padding([14, 16])
+        .width(Length::Fill)
+        .style(theme::card_style);
+
+        column![
+            self.view_page_title(self.catalog.t("settings.tab.quality")),
+            image_card,
+            video_card,
+            audio_card,
+        ]
+        .spacing(14)
+        .width(Length::Fill)
+        .into()
+    }
+
+    fn view_engines_tab(&self) -> Element<'_, SettingsMsg> {
+        let mut office_row = row![].spacing(16).align_y(Alignment::Center);
+        for (name_key, detected) in [
+            ("settings.engines.office_word", self.installed_office.word),
+            ("settings.engines.office_excel", self.installed_office.excel),
+            (
+                "settings.engines.office_ppt",
+                self.installed_office.powerpoint,
+            ),
+        ] {
+            let status_key = if detected {
+                "settings.engines.available"
+            } else {
+                "settings.engines.not_detected"
+            };
+            office_row = office_row.push(
+                row![
+                    theme::status_dot(if detected {
+                        StatusDotKind::Ready
+                    } else {
+                        StatusDotKind::NotInstalled
+                    }),
+                    text(format!(
+                        "{}: {}",
+                        self.catalog.t(name_key),
+                        self.catalog.t(status_key)
+                    ))
+                    .size(12.0)
+                    .color(if detected {
+                        theme::TEXT_PRIMARY
+                    } else {
+                        theme::TEXT_MUTED
+                    }),
+                ]
+                .spacing(6)
+                .align_y(Alignment::Center),
+            );
+        }
+
+        let builtin_office_card = container(
+            column![
+                row![
+                    theme::status_dot(StatusDotKind::Ready),
+                    text(self.catalog.t("settings.engines.tier1_heading"))
+                        .font(theme::FONT_UI_SEMIBOLD)
+                        .size(14.0)
+                        .color(theme::TEXT_PRIMARY),
+                ]
+                .spacing(8)
+                .align_y(Alignment::Center),
+                text(self.catalog.t("settings.engines.tier1_explain"))
+                    .size(12.0)
+                    .color(theme::TEXT_SECONDARY),
+                theme::hairline_horizontal(),
+                text(self.catalog.t("settings.engines.office_heading"))
+                    .font(theme::FONT_UI_SEMIBOLD)
+                    .size(14.0)
+                    .color(theme::TEXT_PRIMARY),
+                text(self.catalog.t("settings.engines.tier2_explain"))
+                    .size(12.0)
+                    .color(theme::TEXT_SECONDARY),
+                checkbox(self.config.use_ms_office)
+                    .label(self.catalog.t("settings.engines.use_office"))
+                    .text_size(13.0)
+                    .size(16.0)
+                    .style(theme::checkbox_style)
+                    .on_toggle(SettingsMsg::ToggleUseMsOffice),
+                office_row,
+            ]
+            .spacing(8),
+        )
+        .padding([14, 16])
+        .width(Length::Fill)
+        .style(theme::card_style);
+
+        let mut list = column![
+            self.view_page_title(self.catalog.t("settings.tab.engines")),
+            builtin_office_card,
+            column![
+                text(self.catalog.t("settings.engines.tier3_heading"))
+                    .font(theme::FONT_UI_SEMIBOLD)
+                    .size(14.0)
+                    .color(theme::TEXT_PRIMARY),
+                text(self.catalog.t("settings.engines.tier3_explain"))
+                    .size(12.0)
+                    .color(theme::TEXT_SECONDARY),
+            ]
+            .spacing(4),
+        ]
+        .spacing(12)
+        .width(Length::Fill);
+
+        let show_copied = self
+            .copied_source_url_until
+            .is_some_and(|until| Instant::now() < until);
+
+        for status in &self.engine_statuses {
+            let id = status.spec.id;
+            let local_dl = self.downloads.get(&id);
+            let ext_dl = self.external_downloads.get(&id);
+            let is_downloading = local_dl.is_some() || ext_dl.is_some();
+            let expanded = self.expanded_engine_source == Some(id);
+
+            let dot_kind = if is_downloading {
+                StatusDotKind::Busy
+            } else if status.installed {
+                StatusDotKind::Ready
+            } else {
+                StatusDotKind::NotInstalled
+            };
+
+            let action_control: Element<'_, SettingsMsg> = if let Some(dl) = local_dl {
+                row![
+                    progress_bar(0.0..=1.0, dl.fraction)
+                        .length(Length::Fixed(110.0))
+                        .girth(Length::Fixed(7.0))
+                        .style(theme::progress_bar_style),
+                    text(format!("{:.0}%", dl.fraction * 100.0))
+                        .font(theme::FONT_MONO)
+                        .size(11.5)
+                        .color(theme::ACCENT_TEXT),
+                    button(text(self.catalog.t("settings.engines.cancel")).size(12.0))
+                        .padding([4, 10])
+                        .style(theme::secondary_button_style)
+                        .on_press(SettingsMsg::CancelEngineDownload(id)),
+                ]
+                .spacing(8)
+                .align_y(Alignment::Center)
+                .into()
+            } else if let Some(ext) = ext_dl {
+                row![
+                    progress_bar(0.0..=1.0, ext.fraction)
+                        .length(Length::Fixed(110.0))
+                        .girth(Length::Fixed(7.0))
+                        .style(theme::progress_bar_style),
+                    text(format!("{:.0}%", ext.fraction * 100.0))
+                        .font(theme::FONT_MONO)
+                        .size(11.5)
+                        .color(theme::WARNING),
+                    button(text(self.catalog.t("settings.engines.cancel")).size(12.0))
+                        .padding([4, 10])
+                        .style(theme::secondary_button_style)
+                        .on_press(SettingsMsg::CancelExternalDownload(id)),
+                ]
+                .spacing(8)
+                .align_y(Alignment::Center)
+                .into()
+            } else if status.installed {
+                button(
+                    row![
+                        icons::icon(Icon::Trash, 13.0, theme::ERROR),
+                        text(self.catalog.t("settings.engines.remove")).size(12.5),
+                    ]
+                    .spacing(5)
+                    .align_y(Alignment::Center),
+                )
+                .padding([5, 10])
+                .style(theme::danger_button_style)
+                .on_press(SettingsMsg::RemoveEngine(id))
+                .into()
+            } else {
+                button(
+                    row![
+                        icons::icon(Icon::Download, 13.0, theme::TEXT_PRIMARY),
+                        text(self.catalog.t("settings.engines.download")).size(12.5),
+                    ]
+                    .spacing(5)
+                    .align_y(Alignment::Center),
+                )
+                .padding([5, 12])
+                .style(theme::secondary_button_style)
+                .on_press(SettingsMsg::StartEngineDownload(id))
+                .into()
+            };
+
+            let state_text = if local_dl.is_none() && ext_dl.is_some() {
+                format!(
+                    "{} | {}",
+                    self.catalog.t("settings.engines.downloading_external"),
+                    status.spec.license
+                )
+            } else if local_dl.is_some() {
+                format!(
+                    "{} | {}",
+                    self.catalog.t("settings.engines.downloading"),
+                    status.spec.license
+                )
+            } else if status.installed {
+                format!(
+                    "{} — {} | {}",
+                    self.catalog.t("settings.engines.installed"),
+                    format_bytes(status.disk_bytes),
+                    status.spec.license
+                )
+            } else {
+                format!(
+                    "{} (~{} MB) | {}",
+                    self.catalog.t("settings.engines.not_installed"),
+                    status.spec.approx_size_mb,
+                    status.spec.license
+                )
+            };
+
+            let state_color = if is_downloading {
+                theme::WARNING
+            } else if status.installed {
+                theme::ACCENT_TEXT
+            } else {
+                theme::TEXT_MUTED
+            };
+
+            let header_row = row![
+                row![
+                    theme::status_dot(dot_kind),
+                    text(&status.spec.display_name)
+                        .font(theme::FONT_UI_SEMIBOLD)
+                        .size(13.5)
+                        .color(theme::TEXT_PRIMARY),
+                    text(format!("v{}", status.spec.version))
+                        .font(theme::FONT_MONO)
+                        .size(11.5)
+                        .color(theme::TEXT_MUTED),
+                ]
+                .spacing(8)
+                .align_y(Alignment::Center)
+                .width(Length::Fill),
+                action_control,
+            ]
+            .spacing(10)
+            .align_y(Alignment::Center);
+
+            let source_toggle = button(
+                row![
+                    icons::icon(
+                        if expanded {
+                            Icon::ChevronDown
+                        } else {
+                            Icon::ChevronRight
+                        },
+                        13.0,
+                        theme::ACCENT_TEXT,
+                    ),
+                    text(self.catalog.t("settings.engines.source"))
+                        .size(12.0)
+                        .color(theme::ACCENT_TEXT),
+                ]
+                .spacing(4)
+                .align_y(Alignment::Center),
+            )
+            .padding([3, 8])
+            .style(theme::accent_pill_button_style)
+            .on_press(SettingsMsg::ToggleEngineSource(id));
+
+            let mut card_col = column![header_row].spacing(6).width(Length::Fill);
+
+            if let Some(desc_key) = engine_description_key(id) {
+                card_col = card_col.push(
+                    text(self.catalog.t(desc_key))
+                        .size(12.0)
+                        .color(theme::TEXT_SECONDARY),
+                );
+            }
+
+            card_col = card_col.push(
+                row![
+                    text(state_text)
+                        .font(theme::FONT_MONO)
+                        .size(11.5)
+                        .color(state_color)
+                        .width(Length::Fill),
+                    source_toggle,
+                ]
+                .spacing(8)
+                .align_y(Alignment::Center),
+            );
+
+            // Inline accordion detail panel (no fake modal overlay).
+            if expanded {
+                let copy_label = if show_copied {
+                    self.catalog.t("settings.engines.copied")
+                } else {
+                    self.catalog.t("settings.engines.copy_link")
+                };
+                let copy_icon = if show_copied { Icon::Check } else { Icon::Copy };
+                let copy_color = if show_copied {
+                    theme::ACCENT_TEXT
+                } else {
+                    theme::TEXT_SECONDARY
+                };
+
+                let source_drawer = container(
+                    column![
+                        text(self.catalog.t("settings.engines.source_url"))
+                            .size(11.5)
+                            .color(theme::TEXT_MUTED),
+                        text(&status.spec.url)
+                            .font(theme::FONT_MONO)
+                            .size(11.5)
+                            .color(theme::TEXT_PRIMARY),
+                        text(self.catalog.t("settings.engines.source_sha256"))
+                            .size(11.5)
+                            .color(theme::TEXT_MUTED),
+                        text(&status.spec.sha256)
+                            .font(theme::FONT_MONO)
+                            .size(11.5)
+                            .color(theme::TEXT_SECONDARY),
+                        row![
+                            button(
+                                row![
+                                    icons::icon(copy_icon, 13.0, copy_color),
+                                    text(copy_label).size(12.0),
+                                ]
+                                .spacing(6)
+                                .align_y(Alignment::Center),
+                            )
+                            .padding([4, 10])
+                            .style(theme::secondary_button_style)
+                            .on_press(SettingsMsg::CopySourceUrl(status.spec.url.clone())),
+                            button(
+                                row![
+                                    icons::icon(Icon::ExternalLink, 13.0, theme::ACCENT_TEXT),
+                                    text(self.catalog.t("settings.engines.open_in_browser"))
+                                        .size(12.0),
+                                ]
+                                .spacing(6)
+                                .align_y(Alignment::Center),
+                            )
+                            .padding([4, 10])
+                            .style(theme::link_button_style)
+                            .on_press(SettingsMsg::OpenUrl(status.spec.url.clone())),
+                        ]
+                        .spacing(8)
+                        .align_y(Alignment::Center),
+                    ]
+                    .spacing(6),
+                )
+                .padding([10, 12])
+                .width(Length::Fill)
+                .style(theme::nested_strip_style);
+
+                card_col = card_col
+                    .push(theme::hairline_horizontal())
+                    .push(source_drawer);
+            }
+
+            let engine_card = container(card_col)
+                .padding([12, 14])
+                .width(Length::Fill)
+                .style(theme::card_style);
+
+            list = list.push(engine_card);
+        }
+
+        list.into()
     }
 }
 
@@ -1850,80 +2165,23 @@ impl Drop for SettingsApp {
     }
 }
 
-impl eframe::App for SettingsApp {
-    fn clear_color(&self, visuals: &egui::Visuals) -> [f32; 4] {
-        visuals.panel_fill.to_normalized_gamma_f32()
+fn open_url_in_browser(url: &str) -> std::io::Result<()> {
+    if !url.starts_with("https://") || url.contains(['"', '\0', '\r', '\n']) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "only valid https:// URLs can be opened",
+        ));
     }
-
-    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
-        if ui.ctx().input(|i| i.viewport().close_requested()) {
-            self.cancel_and_join_downloads();
-        }
-        self.poll_downloads(ui.ctx());
-        self.poll_updates(ui.ctx());
-        self.clear_expired_status(Instant::now(), Some(ui.ctx()));
-
-        let pal = theme::palette(ui);
-
-        egui::Panel::top("settings_tabs")
-            .frame(theme::header_frame(&pal))
-            .show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    for (tab, key) in [
-                        (SettingsTab::General, "settings.tab.general"),
-                        (SettingsTab::ContextMenu, "settings.tab.menu"),
-                        (SettingsTab::Quality, "settings.tab.quality"),
-                        (SettingsTab::Engines, "settings.tab.engines"),
-                    ] {
-                        if theme::nav_tab(ui, self.active_tab == tab, &self.catalog.t(key))
-                            .clicked()
-                        {
-                            self.active_tab = tab;
-                        }
-                    }
-
-                    if let UpdateState::Available(update) = &self.update_state {
-                        let badge = format!(
-                            "{}: v{}",
-                            self.catalog.t("settings.general.update_available"),
-                            update.version
-                        );
-                        let row_h = ui.spacing().interact_size.y;
-                        let rem_w = ui.available_width().max(0.0);
-                        ui.allocate_ui_with_layout(
-                            egui::vec2(rem_w, row_h),
-                            egui::Layout::right_to_left(egui::Align::Center),
-                            |ui| {
-                                if theme::accent_pill_button(ui, &badge).clicked() {
-                                    self.active_tab = SettingsTab::General;
-                                }
-                            },
-                        );
-                    }
-                });
-            });
-
-        egui::Panel::bottom("settings_actions")
-            .frame(theme::footer_frame(&pal))
-            .show(ui, |ui| {
-                self.render_bottom_actions(ui);
-            });
-
-        egui::CentralPanel::default()
-            .frame(theme::canvas_frame(&pal))
-            .show(ui, |ui| {
-                egui::ScrollArea::vertical()
-                    .auto_shrink([false, false])
-                    .show(ui, |ui| match self.active_tab {
-                        SettingsTab::General => self.render_general_tab(ui),
-                        SettingsTab::ContextMenu => self.render_context_menu_tab(ui),
-                        SettingsTab::Quality => self.render_quality_tab(ui),
-                        SettingsTab::Engines => self.render_engines_tab(ui),
-                    });
-            });
-
-        self.render_engine_source_modal(ui.ctx());
-    }
+    let system_root = std::env::var_os("SystemRoot")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
+    let rundll32 = system_root.join("System32").join("rundll32.exe");
+    Command::new(rundll32)
+        .args(["url.dll,FileProtocolHandler", url])
+        .creation_flags(CREATE_NO_WINDOW)
+        .spawn()
+        .map(|_| ())
 }
 
 fn engine_id_label(id: EngineId) -> &'static str {
@@ -1947,37 +2205,53 @@ fn engine_description_key(id: EngineId) -> Option<&'static str> {
     }
 }
 
-fn modal_flash_phase(started: Option<Instant>, now: Instant) -> Option<bool> {
-    let started = started?;
-    let elapsed_ms = now.saturating_duration_since(started).as_millis();
-    let step = elapsed_ms / MODAL_FLASH_STEP_MS;
-    if step >= MODAL_FLASH_STEPS {
-        None
-    } else {
-        Some(step.is_multiple_of(2))
-    }
-}
-
-fn play_modal_attention_beep() {
-    // SAFETY: `MessageBeep` takes a Win32 alert sound constant and requires no pointers.
-    unsafe {
-        MessageBeep(MB_OK);
-    }
-}
-
 fn format_bytes(bytes: u64) -> String {
-    const MB: f64 = 1024.0 * 1024.0;
     const KB: f64 = 1024.0;
-    if bytes >= 1024 * 1024 {
-        format!("{:.1} MB", bytes as f64 / MB)
+    const MB: f64 = KB * 1024.0;
+    const GB: f64 = MB * 1024.0;
+    let b = bytes as f64;
+    if b >= GB {
+        format!("{:.2} GB", b / GB)
+    } else if b >= MB {
+        format!("{:.1} MB", b / MB)
+    } else if b >= KB {
+        format!("{:.0} KB", b / KB)
     } else {
-        format!("{:.0} KB", bytes as f64 / KB)
+        format!("{bytes} B")
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::mpsc;
+
+    fn test_app(dir: &std::path::Path) -> SettingsApp {
+        let manager = Arc::new(EngineManager::new(
+            dir.join("engines"),
+            "http://127.0.0.1:9/unused.json".into(),
+        ));
+        let engine_statuses = manager.status_all();
+        let config = AppConfig::default();
+        SettingsApp {
+            config_path: dir.join("config.json"),
+            saved_config: config.clone(),
+            config,
+            os_locale: None,
+            catalog: LocaleCatalog::resolve(LanguageMode::English, None),
+            active_tab: SettingsTab::General,
+            selected_source_format: Format::Jpg,
+            engine_manager: manager,
+            engine_statuses,
+            installed_office: InstalledOffice::default(),
+            downloads: HashMap::new(),
+            external_downloads: HashMap::new(),
+            update_state: UpdateState::Idle,
+            expanded_engine_source: None,
+            copied_source_url_until: None,
+            status_message: None,
+        }
+    }
 
     #[test]
     fn settings_menu_selection_enforces_16_item_cap() {
@@ -2000,28 +2274,16 @@ mod tests {
 
         assert_eq!(validate_menu_selection(exact_15, false), Ok(()));
         assert_eq!(validate_menu_selection(over_16, false), Err(15));
-
-        let mut cfg = AppConfig::default();
-        cfg.custom_targets.insert(
-            "jpg".to_string(),
-            all_outputs.iter().map(|f| f.extension().to_string()).collect(),
-        );
-        cfg.show_settings_in_menu = true;
-        assert!(
-            cfg.effective_menu_targets(Format::Jpg).len() <= max_format_targets_allowed(true)
-        );
-        cfg.show_settings_in_menu = false;
-        assert!(
-            cfg.effective_menu_targets(Format::Jpg).len() <= max_format_targets_allowed(false)
-        );
     }
 
     #[test]
     fn embedded_window_icon_decodes_to_rgba() {
-        let icon = load_window_icon().expect("embedded quickconvert.ico should decode 32x32 DIB");
-        assert_eq!(icon.width, 32);
-        assert_eq!(icon.height, 32);
-        assert_eq!(icon.rgba.len(), 32 * 32 * 4);
+        let (rgba, w, h) =
+            load_window_icon_rgba().expect("embedded quickconvert.ico should decode 32x32 DIB");
+        assert_eq!(w, 32);
+        assert_eq!(h, 32);
+        assert_eq!(rgba.len(), 32 * 32 * 4);
+        assert!(load_window_icon().is_some());
     }
 
     #[test]
@@ -2034,32 +2296,8 @@ mod tests {
         }
 
         let dir = tempfile::tempdir().unwrap();
-        let config_path = dir.path().join("config.json");
-        let manager = Arc::new(EngineManager::new(
-            dir.path().join("engines"),
-            "http://127.0.0.1:9/unused.json".into(),
-        ));
-        let catalog = LocaleCatalog::resolve(LanguageMode::English, None);
-
-        let mut app = SettingsApp {
-            config_path,
-            config: AppConfig::default(),
-            os_locale: None,
-            catalog,
-            active_tab: SettingsTab::Engines,
-            selected_source_format: Format::Jpg,
-            engine_manager: manager,
-            engine_statuses: Vec::new(),
-            installed_office: InstalledOffice::default(),
-            downloads: HashMap::new(),
-            external_downloads: HashMap::new(),
-            last_external_poll: Instant::now(),
-            update_state: UpdateState::Idle,
-            inspected_engine_source: None,
-            copied_source_url_until: None,
-            source_modal_flash_started: None,
-            status_message: None,
-        };
+        let mut app = test_app(dir.path());
+        app.active_tab = SettingsTab::Engines;
 
         let temp_part = dir.path().join(".dl-ffmpeg-test.tmp");
         std::fs::write(&temp_part, b"partial").unwrap();
@@ -2068,7 +2306,6 @@ mod tests {
         let worker_cancel = Arc::clone(&cancel);
         let worker_done = Arc::new(AtomicBool::new(false));
         let worker_done_clone = Arc::clone(&worker_done);
-        let (tx, rx) = mpsc::channel();
         let (started_tx, started_rx) = mpsc::channel();
         let worker_part = temp_part.clone();
 
@@ -2078,7 +2315,6 @@ mod tests {
             while !worker_cancel.load(Ordering::Relaxed) {
                 std::thread::sleep(Duration::from_millis(5));
             }
-            let _ = tx.send(DownloadEvent::Finished(Err("download cancelled".into())));
             worker_done_clone.store(true, Ordering::Release);
         });
         started_rx.recv().unwrap();
@@ -2088,7 +2324,6 @@ mod tests {
             ActiveDownload {
                 fraction: 0.25,
                 cancel: Arc::clone(&cancel),
-                rx,
                 handle: Some(handle),
             },
         );
@@ -2100,147 +2335,6 @@ mod tests {
         assert!(
             !temp_part.exists(),
             "worker must exit and drop its temp file guard before SettingsApp::drop returns"
-        );
-    }
-
-    #[test]
-    fn bottom_actions_keep_buttons_visible_with_long_error_message() {
-        let dir = tempfile::tempdir().unwrap();
-        let manager = Arc::new(EngineManager::new(
-            dir.path().join("engines"),
-            "http://127.0.0.1:9/unused.json".into(),
-        ));
-        let mut app = SettingsApp {
-            config_path: dir.path().join("config.json"),
-            config: AppConfig::default(),
-            os_locale: None,
-            catalog: LocaleCatalog::resolve(LanguageMode::English, None),
-            active_tab: SettingsTab::Engines,
-            selected_source_format: Format::Jpg,
-            engine_manager: manager,
-            engine_statuses: Vec::new(),
-            installed_office: InstalledOffice::default(),
-            downloads: HashMap::new(),
-            external_downloads: HashMap::new(),
-            last_external_poll: Instant::now(),
-            update_state: UpdateState::Idle,
-            inspected_engine_source: None,
-            copied_source_url_until: None,
-            source_modal_flash_started: None,
-            status_message: Some(StatusBanner {
-                text: "FFmpeg: checksum mismatch: expected 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef, got fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210".to_string(),
-                is_error: true,
-                expires_at: Instant::now() + STATUS_ERROR_TTL,
-            }),
-        };
-
-        let ctx = egui::Context::default();
-        let raw_input = egui::RawInput {
-            screen_rect: Some(egui::Rect::from_min_size(
-                egui::Pos2::ZERO,
-                egui::vec2(560.0, 440.0),
-            )),
-            ..Default::default()
-        };
-
-        let mut rects = None;
-        let mut full_output = ctx.run_ui(raw_input, |ui| {
-            egui::Panel::bottom("settings_actions").show(ui, |ui| {
-                rects = Some(app.render_bottom_actions(ui));
-            });
-        });
-        full_output.textures_delta.clear();
-
-        let (close_rect, save_rect) = rects.expect("bottom actions must render");
-        assert!(
-            close_rect.right() <= 560.0,
-            "Close button clipped past right edge: {close_rect:?}"
-        );
-        assert!(
-            save_rect.right() <= close_rect.left(),
-            "Save & Apply must appear left of Close: save={save_rect:?}, close={close_rect:?}"
-        );
-        assert!(
-            save_rect.left() >= 0.0,
-            "Save & Apply clipped past left edge: {save_rect:?}"
-        );
-    }
-
-    #[test]
-    fn bottom_panel_does_not_collapse_central_panel_across_frames() {
-        let dir = tempfile::tempdir().unwrap();
-        let manager = Arc::new(EngineManager::new(
-            dir.path().join("engines"),
-            "http://127.0.0.1:9/unused.json".into(),
-        ));
-        let mut app = SettingsApp {
-            config_path: dir.path().join("config.json"),
-            config: AppConfig::default(),
-            catalog: LocaleCatalog::resolve(LanguageMode::English, None),
-            os_locale: None,
-            active_tab: SettingsTab::Quality,
-            selected_source_format: Format::Jpg,
-            engine_manager: manager,
-            engine_statuses: Vec::new(),
-            installed_office: InstalledOffice::default(),
-            downloads: HashMap::new(),
-            external_downloads: HashMap::new(),
-            last_external_poll: Instant::now(),
-            update_state: UpdateState::Idle,
-            inspected_engine_source: None,
-            copied_source_url_until: None,
-            source_modal_flash_started: None,
-            status_message: None,
-        };
-
-        let ctx = egui::Context::default();
-        let mut bottom_rect = egui::Rect::NOTHING;
-        let mut central_rect = egui::Rect::NOTHING;
-        let mut close_rect = egui::Rect::NOTHING;
-
-        for _ in 0..100 {
-            let raw_input = egui::RawInput {
-                screen_rect: Some(egui::Rect::from_min_size(
-                    egui::Pos2::ZERO,
-                    egui::vec2(680.0, 540.0),
-                )),
-                ..Default::default()
-            };
-            let mut full_output = ctx.run_ui(raw_input, |ui| {
-                egui::Panel::top("settings_tabs").show(ui, |ui| {
-                    ui.add_space(4.0);
-                    ui.horizontal(|ui| {
-                        ui.selectable_value(&mut app.active_tab, SettingsTab::General, "General");
-                        ui.selectable_value(&mut app.active_tab, SettingsTab::Quality, "Quality");
-                    });
-                    ui.add_space(4.0);
-                });
-                let bottom_resp = egui::Panel::bottom("settings_actions").show(ui, |ui| {
-                    ui.add_space(4.0);
-                    let (c_rect, _) = app.render_bottom_actions(ui);
-                    close_rect = c_rect;
-                    ui.add_space(4.0);
-                });
-                bottom_rect = bottom_resp.response.rect;
-                let central_resp = egui::CentralPanel::default().show(ui, |ui| {
-                    app.render_quality_tab(ui);
-                });
-                central_rect = central_resp.response.rect;
-            });
-            full_output.textures_delta.clear();
-        }
-
-        assert!(
-            bottom_rect.height() < 80.0,
-            "bottom action panel expanded and swallowed window: {bottom_rect:?}"
-        );
-        assert!(
-            central_rect.height() > 380.0,
-            "central panel collapsed: {central_rect:?}"
-        );
-        assert!(
-            close_rect.bottom() > 490.0,
-            "Close button drifted away from bottom edge: {close_rect:?}"
         );
     }
 
@@ -2266,100 +2360,17 @@ mod tests {
     #[test]
     fn status_banner_auto_clears_after_expiry() {
         let dir = tempfile::tempdir().unwrap();
-        let manager = Arc::new(EngineManager::new(
-            dir.path().join("engines"),
-            "http://127.0.0.1:9/unused.json".into(),
-        ));
-        let mut app = SettingsApp {
-            config_path: dir.path().join("config.json"),
-            config: AppConfig::default(),
-            os_locale: None,
-            catalog: LocaleCatalog::resolve(LanguageMode::English, None),
-            active_tab: SettingsTab::Engines,
-            selected_source_format: Format::Jpg,
-            engine_manager: manager,
-            engine_statuses: Vec::new(),
-            installed_office: InstalledOffice::default(),
-            downloads: HashMap::new(),
-            external_downloads: HashMap::new(),
-            last_external_poll: Instant::now(),
-            update_state: UpdateState::Idle,
-            inspected_engine_source: None,
-            copied_source_url_until: None,
-            source_modal_flash_started: None,
-            status_message: None,
-        };
+        let mut app = test_app(dir.path());
 
         app.set_status("FFmpeg: download cancelled", true);
         assert!(app.status_message.is_some());
         let expires_at = app.status_message.as_ref().unwrap().expires_at;
 
-        app.clear_expired_status(expires_at - Duration::from_millis(50), None);
-        assert!(app.status_message.is_some(), "banner should remain before expiry");
+        app.clear_expired_timers(expires_at - Duration::from_millis(50));
+        assert!(app.status_message.is_some());
 
-        app.clear_expired_status(expires_at + Duration::from_millis(1), None);
-        assert!(app.status_message.is_none(), "banner must auto-clear once expired");
-    }
-
-    #[test]
-    fn engine_cards_stay_compact_across_frames() {
-        let dir = tempfile::tempdir().unwrap();
-        let manager = Arc::new(EngineManager::new(
-            dir.path().join("engines"),
-            "http://127.0.0.1:9/unused.json".into(),
-        ));
-        let statuses = manager.status_all();
-        assert_eq!(statuses.len(), 4);
-        let mut app = SettingsApp {
-            config_path: dir.path().join("config.json"),
-            config: AppConfig::default(),
-            os_locale: None,
-            catalog: LocaleCatalog::resolve(LanguageMode::English, None),
-            active_tab: SettingsTab::Engines,
-            selected_source_format: Format::Jpg,
-            engine_manager: manager,
-            engine_statuses: statuses,
-            installed_office: InstalledOffice::default(),
-            downloads: HashMap::new(),
-            external_downloads: HashMap::new(),
-            last_external_poll: Instant::now(),
-            update_state: UpdateState::Idle,
-            inspected_engine_source: None,
-            copied_source_url_until: None,
-            source_modal_flash_started: None,
-            status_message: None,
-        };
-
-        let ctx = egui::Context::default();
-        let mut content_h_5 = 0.0;
-        let mut content_h_10 = 0.0;
-        for frame in 0..10 {
-            let raw_input = egui::RawInput {
-                screen_rect: Some(egui::Rect::from_min_size(
-                    egui::Pos2::ZERO,
-                    egui::vec2(680.0, 540.0),
-                )),
-                ..Default::default()
-            };
-            let mut full_output = ctx.run_ui(raw_input, |ui| {
-                egui::CentralPanel::default().show(ui, |ui| {
-                    let resp = ui.vertical(|ui| {
-                        app.render_engines_tab(ui);
-                    });
-                    if frame == 4 {
-                        content_h_5 = resp.response.rect.height();
-                    }
-                    if frame == 9 {
-                        content_h_10 = resp.response.rect.height();
-                    }
-                });
-            });
-            full_output.textures_delta.clear();
-        }
-        assert!(
-            (content_h_10 - content_h_5).abs() < 1.0 && content_h_10 < 820.0,
-            "engines tab cards unexpectedly expanded vertically: frame5={content_h_5}, frame10={content_h_10}"
-        );
+        app.clear_expired_timers(expires_at + Duration::from_millis(1));
+        assert!(app.status_message.is_none());
     }
 
     #[test]
@@ -2388,118 +2399,34 @@ mod tests {
     }
 
     #[test]
-    fn context_menu_target_labels_and_external_download_render_cleanly() {
+    fn dirty_state_and_accordion_behavior_work_cleanly() {
         let dir = tempfile::tempdir().unwrap();
-        let manager = Arc::new(EngineManager::new(
-            dir.path().join("engines"),
-            "http://127.0.0.1:9/unused.json".into(),
-        ));
-        let statuses = manager.status_all();
-        let mut external_downloads = HashMap::new();
-        external_downloads.insert(
-            EngineId::Ffmpeg,
-            ExternalDownloadState {
-                engine: EngineId::Ffmpeg,
-                pid: std::process::id(),
-                fraction: 0.42,
-            },
-        );
-        let mut app = SettingsApp {
-            config_path: dir.path().join("config.json"),
-            config: AppConfig::default(),
-            os_locale: None,
-            catalog: LocaleCatalog::resolve(LanguageMode::English, None),
-            active_tab: SettingsTab::ContextMenu,
-            selected_source_format: Format::Mp4,
-            engine_manager: Arc::clone(&manager),
-            engine_statuses: statuses,
-            installed_office: InstalledOffice::default(),
-            downloads: HashMap::new(),
-            external_downloads,
-            last_external_poll: Instant::now(),
-            update_state: UpdateState::Idle,
-            inspected_engine_source: None,
-            copied_source_url_until: None,
-            source_modal_flash_started: None,
-            status_message: None,
-        };
+        let mut app = test_app(dir.path());
 
-        let router = EngineRouter::with_installed_office(
-            app.config.use_ms_office,
-            app.installed_office,
-            Arc::clone(&manager),
-        );
-        assert_eq!(
-            app.missing_engine_for_ui(&router, Format::Mp4, Format::Mp3),
-            Some(EngineId::Ffmpeg)
-        );
-        assert_eq!(
-            app.missing_engine_for_ui(&router, Format::Jpg, Format::Png),
-            None
-        );
+        assert!(!app.is_dirty());
+        let _ = app.update(SettingsMsg::ImageQualityChanged(82));
+        assert!(app.is_dirty());
 
-        let ctx = egui::Context::default();
-        let raw_input = egui::RawInput {
-            screen_rect: Some(egui::Rect::from_min_size(
-                egui::Pos2::ZERO,
-                egui::vec2(560.0, 440.0),
-            )),
-            ..Default::default()
-        };
-        let mut full_output = ctx.run_ui(raw_input.clone(), |ui| {
-            egui::CentralPanel::default().show(ui, |ui| {
-                app.render_context_menu_tab(ui);
-            });
-        });
-        full_output.textures_delta.clear();
+        let _ = app.update(SettingsMsg::ToggleEngineSource(EngineId::Ffmpeg));
+        assert_eq!(app.expanded_engine_source, Some(EngineId::Ffmpeg));
 
-        let mut full_output_engines = ctx.run_ui(raw_input, |ui| {
-            egui::CentralPanel::default().show(ui, |ui| {
-                app.render_engines_tab(ui);
-            });
-        });
-        full_output_engines.textures_delta.clear();
+        let _ = app.update(SettingsMsg::EscapePressed);
+        assert_eq!(app.expanded_engine_source, None);
     }
 
     #[test]
-    fn all_tabs_render_cleanly_in_light_and_dark_themes() {
+    fn all_tabs_build_views_cleanly_in_en_and_tr() {
         let dir = tempfile::tempdir().unwrap();
-        let manager = Arc::new(EngineManager::new(
-            dir.path().join("engines"),
-            "http://127.0.0.1:9/unused.json".into(),
-        ));
-        let statuses = manager.status_all();
+        let mut app = test_app(dir.path());
+        app.installed_office = InstalledOffice {
+            word: true,
+            excel: false,
+            powerpoint: true,
+        };
+        app.expanded_engine_source = Some(EngineId::Ffmpeg);
 
-        for mode in [ThemeMode::Light, ThemeMode::Dark] {
-            let ctx = egui::Context::default();
-            theme::install(&ctx, mode);
-            let mut app = SettingsApp {
-                config_path: dir.path().join("config.json"),
-                config: AppConfig {
-                    theme: mode,
-                    ..Default::default()
-                },
-                os_locale: None,
-                catalog: LocaleCatalog::resolve(LanguageMode::Turkish, None),
-                active_tab: SettingsTab::General,
-                selected_source_format: Format::Jpg,
-                engine_manager: Arc::clone(&manager),
-                engine_statuses: statuses.clone(),
-                installed_office: InstalledOffice {
-                    word: true,
-                    excel: false,
-                    powerpoint: true,
-                },
-                downloads: HashMap::new(),
-                external_downloads: HashMap::new(),
-                last_external_poll: Instant::now(),
-                update_state: UpdateState::UpToDate,
-                inspected_engine_source: None,
-                copied_source_url_until: None,
-                source_modal_flash_started: None,
-                status_message: None,
-            };
-
+        for lang in [LanguageMode::English, LanguageMode::Turkish] {
+            app.catalog = LocaleCatalog::resolve(lang, None);
             for tab in [
                 SettingsTab::General,
                 SettingsTab::ContextMenu,
@@ -2507,56 +2434,15 @@ mod tests {
                 SettingsTab::Engines,
             ] {
                 app.active_tab = tab;
-                let raw_input = egui::RawInput {
-                    screen_rect: Some(egui::Rect::from_min_size(
-                        egui::Pos2::ZERO,
-                        egui::vec2(680.0, 540.0),
-                    )),
-                    ..Default::default()
-                };
-                let mut out = ctx.run_ui(raw_input, |ui| {
-                    let pal = theme::palette(ui);
-                    egui::Panel::bottom("settings_actions")
-                        .frame(theme::footer_frame(&pal))
-                        .show(ui, |ui| {
-                            app.render_bottom_actions(ui);
-                        });
-                    egui::CentralPanel::default()
-                        .frame(theme::canvas_frame(&pal))
-                        .show(ui, |ui| match app.active_tab {
-                            SettingsTab::General => app.render_general_tab(ui),
-                            SettingsTab::ContextMenu => app.render_context_menu_tab(ui),
-                            SettingsTab::Quality => app.render_quality_tab(ui),
-                            SettingsTab::Engines => app.render_engines_tab(ui),
-                        });
-                    app.inspected_engine_source = statuses.first().map(|s| s.spec.clone());
-                    app.render_engine_source_modal(ui.ctx());
-                });
-                out.textures_delta.clear();
+                let _ = app.view();
             }
         }
     }
 
     #[test]
-    fn modal_flash_phase_blinks_twice_then_stops() {
-        let t0 = Instant::now();
-        assert_eq!(modal_flash_phase(None, t0), None);
-        assert_eq!(modal_flash_phase(Some(t0), t0), Some(true));
-        assert_eq!(
-            modal_flash_phase(Some(t0), t0 + Duration::from_millis(70)),
-            Some(false)
-        );
-        assert_eq!(
-            modal_flash_phase(Some(t0), t0 + Duration::from_millis(140)),
-            Some(true)
-        );
-        assert_eq!(
-            modal_flash_phase(Some(t0), t0 + Duration::from_millis(210)),
-            Some(false)
-        );
-        assert_eq!(
-            modal_flash_phase(Some(t0), t0 + Duration::from_millis(280)),
-            None
-        );
+    fn open_url_in_browser_rejects_non_https_urls() {
+        assert!(open_url_in_browser("http://example.com").is_err());
+        assert!(open_url_in_browser("file:///C:/Windows/calc.exe").is_err());
+        assert!(open_url_in_browser("https://example.com/\"bad").is_err());
     }
 }

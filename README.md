@@ -6,18 +6,18 @@
 
 **Offline file conversion directly from the classic Windows right-click menu**
 
-[![Latest Release](https://img.shields.io/github/v/release/overflowd/QuickConvert?style=flat-square&label=Release&labelColor=1F2937&color=2563EB)](https://github.com/overflowd/QuickConvert/releases/latest)
-[![CI](https://img.shields.io/github/actions/workflow/status/overflowd/QuickConvert/ci.yml?branch=main&style=flat-square&label=CI&labelColor=1F2937)](https://github.com/overflowd/QuickConvert/actions/workflows/ci.yml)
-[![Platform](https://img.shields.io/badge/Windows-10%20%2F%2011%20x64-334155?style=flat-square&labelColor=1F2937)](https://github.com/overflowd/QuickConvert/releases/latest)
-[![License: MIT](https://img.shields.io/badge/License-MIT-334155?style=flat-square&labelColor=1F2937)](LICENSE)
+[![Latest Release](https://img.shields.io/github/v/release/overflowd/QuickConvert?style=flat-square&label=Release&labelColor=0D0E10&color=E05A2B)](https://github.com/overflowd/QuickConvert/releases/latest)
+[![CI](https://img.shields.io/github/actions/workflow/status/overflowd/QuickConvert/ci.yml?branch=main&style=flat-square&label=CI&labelColor=0D0E10)](https://github.com/overflowd/QuickConvert/actions/workflows/ci.yml)
+[![Platform](https://img.shields.io/badge/Windows-10%20%2F%2011%20x64-1D2026?style=flat-square&labelColor=0D0E10)](https://github.com/overflowd/QuickConvert/releases/latest)
+[![License: MIT](https://img.shields.io/badge/License-MIT-1D2026?style=flat-square&labelColor=0D0E10)](LICENSE)
 
 Right-click any file in File Explorer, choose **Convert to ▸ `<format>`**, and the output appears next to the original — no console flash, no background clutter, no uploads.
 
-[**Download Installer (`v0.3.7`)**](https://github.com/overflowd/QuickConvert/releases/latest) · [Portable ZIP](https://github.com/overflowd/QuickConvert/releases/latest)
+[**Download Installer (`v0.4.0`)**](https://github.com/overflowd/QuickConvert/releases/latest) · [Portable ZIP](https://github.com/overflowd/QuickConvert/releases/latest)
 
 <br />
 
-<img src="assets/demo.gif" width="720" alt="QuickConvert right-click conversion demo in Windows File Explorer" />
+<img src="assets/screenshots/settings-general.png" width="760" alt="QuickConvert v0.4.0 Settings — General tab" />
 
 </div>
 
@@ -27,7 +27,7 @@ Right-click any file in File Explorer, choose **Convert to ▸ `<format>`**, and
 
 | Area | Behavior |
 | --- | --- |
-| **Native Rust core (~14 MB)** | Starts in milliseconds, stays silent on the taskbar by default, and never flashes a `cmd.exe` window. |
+| **Native Rust core (single executable)** | Starts in milliseconds on `iced 0.14` (`tiny-skia`), stays silent on the taskbar by default, and never flashes a `cmd.exe` window. |
 | **Local and private** | Files never leave your PC. No uploads, no watermarks, no size limits, no accounts, no telemetry. |
 | **Explorer-safe per-user setup** | Registers in `HKCU` Registry with no Administrator prompt and no DLL injection into `explorer.exe`. |
 | **Non-destructive by default** | Writes atomically beside the original (`photo (1).png` on name collision) and leaves source files intact unless Recycle Bin cleanup is enabled. |
@@ -79,37 +79,29 @@ All external CLI processes launch strictly with `CREATE_NO_WINDOW` and live in `
 Open **QuickConvert** from the Start Menu, from **Settings...** inside the context menu, or by running `quickconvert.exe`. Configuration is stored in `%AppData%\QuickConvert\config.json`:
 
 - **Language:** `English` (default), `Türkçe`, or `System Default` (auto-detects Windows locale with English fallback).
-- **Appearance:** `System` (default), `Light`, or `Dark` Nordic Utility Sheet theme with live switching across Settings and Progress windows.
+- **Forged Instrument Dark UI (`iced 0.14`):** Rebuilt on `iced 0.14` (`tiny-skia` software 2D renderer, zero GPU/RDP quirks) with an Obsidian Black and Rust Orange palette, native Windows DWM dark titlebar, sidebar navigation, keyboard shortcuts (`Ctrl+S` to save, `Esc` to dismiss), and unsaved-changes tracking.
 - **In-App Updates:** Checks GitHub Releases on launch and on demand via **Check for Updates**, with one-click updating for both installed and portable copies.
 - **Visibility Modes:**
   - **Silent (default):** No taskbar window; native Windows Toast notifications for errors, long jobs, engine downloads, and optional short-job (`< 2s`) notifications.
-  - **Progress Window:** Compact live progress window with per-file progress, **Cancel**, **Open Folder**, and **Close** (stays open after completion until you close it, with an optional toggle for short `< 2s` conversions).
+  - **Progress Window:** Compact event-driven progress window with per-file progress, **Cancel**, **Open Folder**, and **Close** (stays open after completion until you close it, with an optional toggle for short `< 2s` conversions).
 - **Persistent System Tray & Startup:** Optional always-visible system tray icon (left-click opens Settings, right-click opens Settings / Quit) with a separate Windows startup toggle.
-- **Context Menu, Quality & Engines:** Toggle categories, customize per-format target lists (enforcing Explorer's 16-item submenu cap), tune image quality (`1–100`), video encoding preset (`Fast / Balanced / High`), audio bitrate (`128 / 192 / 320 kbps`), and manage downloadable Tier 3 engines with inspectable download URLs and SHA-256 checksums.
-
-<p align="center">
-  <img src="assets/screenshots/settings-general.png" width="720" alt="QuickConvert Settings — General tab" />
-</p>
+- **Context Menu, Quality & Engines:** Toggle categories, customize per-format target lists (enforcing Explorer's 16-item submenu cap), tune image quality (`1–100`), video encoding preset (`Fast / Balanced / High`), audio bitrate (`128 / 192 / 320 kbps`), and manage downloadable Tier 3 engines with inline expandable download URL and SHA-256 checksum inspection.
 
 <details>
-<summary>More screenshots: Context Menu, Settings Tabs, and Engines</summary>
+<summary>More screenshots: Context Menu, Quality, and Engines</summary>
 
 <br />
 
 <p align="center">
-  <img src="assets/screenshots/context-menu.png" width="520" alt="QuickConvert right-click context menu in Windows File Explorer" />
+  <img src="assets/screenshots/settings-context-menu.png" width="760" alt="QuickConvert Settings — Context Menu tab" />
 </p>
 
 <p align="center">
-  <img src="assets/screenshots/settings-context-menu.png" width="720" alt="QuickConvert Settings — Context Menu tab" />
+  <img src="assets/screenshots/settings-quality.png" width="760" alt="QuickConvert Settings — Quality tab" />
 </p>
 
 <p align="center">
-  <img src="assets/screenshots/settings-quality.png" width="720" alt="QuickConvert Settings — Quality tab" />
-</p>
-
-<p align="center">
-  <img src="assets/screenshots/settings-engines.png" width="720" alt="QuickConvert Settings — Engines tab" />
+  <img src="assets/screenshots/settings-engines.png" width="760" alt="QuickConvert Settings — Engines tab" />
 </p>
 
 </details>
@@ -119,7 +111,7 @@ Open **QuickConvert** from the Start Menu, from **Settings...** inside the conte
 ## Installation & Portable Usage
 
 ### Per-User Windows Installer (Recommended)
-Download **`QuickConvert-Setup-0.3.7-x64.exe`** from the [Latest Release](https://github.com/overflowd/QuickConvert/releases/latest):
+Download **`QuickConvert-Setup-0.4.0-x64.exe`** from the [Latest Release](https://github.com/overflowd/QuickConvert/releases/latest):
 - No UAC / Administrator prompt (`PrivilegesRequired=lowest`).
 - Installs to `%LocalAppData%\QuickConvert\` and registers `HKCU` context menu entries automatically.
 - Uninstalling removes all `HKCU` Registry entries and optionally asks whether to delete cached engines and settings.
@@ -133,7 +125,7 @@ scoop install quickconvert
 ```
 
 ### Portable ZIP & CLI Usage
-Extract **`QuickConvert-0.3.7-win64-portable.zip`** anywhere and manage context menu registration per user:
+Extract **`QuickConvert-0.4.0-win64-portable.zip`** anywhere and manage context menu registration per user:
 
 ```powershell
 # Register classic context menu entries under HKCU

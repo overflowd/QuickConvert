@@ -93,6 +93,7 @@
   "settings.engines.desc.pdf_renderer": "PDF sayfalarını görsele dönüştürmek için gerekir (PDF -> PNG, JPG, WebP).",
   "settings.engines.desc.imagemagick": "HEIC/HEIF, PSD ve AVIF görsellerini okuyup diğer formatlara dönüştürmek için gerekir.",
   "settings.save_apply": "Kaydet ve Uygula",
+  "settings.unsaved_changes": "Kaydedilmemiş değişiklikler",
   "settings.close": "Kapat",
   "settings.status.saved": "Ayarlar kaydedildi ve sağ tık menüsü güncellendi",
   "settings.status.registered": "Sağ tık menüsü kaydedildi",

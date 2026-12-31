@@ -1,6 +1,8 @@
 #![windows_subsystem = "windows"]
 
 mod cli;
+mod dwm;
+mod icons;
 mod theme;
 mod ui_progress;
 mod ui_settings;
