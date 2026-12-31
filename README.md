@@ -17,7 +17,7 @@ Right-click any file in File Explorer, choose **Convert to ▸ `<format>`**, and
 
 <br />
 
-<img src="assets/screenshots/settings-general.png" width="760" alt="QuickConvert v0.4.0 Settings — General tab" />
+<img src="assets/demo.gif" width="720" alt="QuickConvert right-click conversion demo in Windows File Explorer" />
 
 </div>
 
@@ -87,10 +87,18 @@ Open **QuickConvert** from the Start Menu, from **Settings...** inside the conte
 - **Persistent System Tray & Startup:** Optional always-visible system tray icon (left-click opens Settings, right-click opens Settings / Quit) with a separate Windows startup toggle.
 - **Context Menu, Quality & Engines:** Toggle categories, customize per-format target lists (enforcing Explorer's 16-item submenu cap), tune image quality (`1–100`), video encoding preset (`Fast / Balanced / High`), audio bitrate (`128 / 192 / 320 kbps`), and manage downloadable Tier 3 engines with inline expandable download URL and SHA-256 checksum inspection.
 
+<p align="center">
+  <img src="assets/screenshots/settings-general.png" width="760" alt="QuickConvert Settings — General tab" />
+</p>
+
 <details>
-<summary>More screenshots: Context Menu, Quality, and Engines</summary>
+<summary>More screenshots: Context Menu, Settings Tabs, and Engines</summary>
 
 <br />
+
+<p align="center">
+  <img src="assets/screenshots/context-menu.png" width="520" alt="QuickConvert right-click context menu in Windows File Explorer" />
+</p>
 
 <p align="center">
   <img src="assets/screenshots/settings-context-menu.png" width="760" alt="QuickConvert Settings — Context Menu tab" />
