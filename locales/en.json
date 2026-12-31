@@ -113,5 +113,5 @@
   "notify.downloading": "Downloading engine...",
   "notify.downloading_engine": "Downloading {engine}...",
   "dialog.download_engine.title": "QuickConvert",
-  "dialog.download_engine.body": "Converting this file requires downloading {engine} (~{size} MB, one-time setup).\n\nDownload now and continue?"
+  "dialog.download_engine.body": "Converting this file requires downloading third-party engine {engine} ({license}, ~{size} MB, one-time setup) from its official release source.\n\nDownload now and continue?"
 }

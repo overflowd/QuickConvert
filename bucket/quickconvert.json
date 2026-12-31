@@ -6,7 +6,7 @@
     "architecture": {
         "64bit": {
             "url": "https://github.com/overflowd/QuickConvert/releases/download/v0.4.0/QuickConvert-0.4.0-win64-portable.zip",
-            "hash": "d6b37062fc96e9a0e3267a6c5f98abb4eae6100efe0ae068422f7deb66e8e7c3"
+            "hash": "4fae261bfd86ce8594c4c8bfdbd305d92226849abd4b516ea2e9bcc339225c74"
         }
     },
     "bin": "quickconvert.exe",

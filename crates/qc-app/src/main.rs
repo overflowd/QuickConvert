@@ -210,6 +210,19 @@ fn collect_missing_engines_to_confirm(
     missing
 }
 
+fn format_download_engine_prompt(
+    catalog: &LocaleCatalog,
+    id: EngineId,
+    license: &str,
+    approx_mb: u32,
+) -> String {
+    catalog
+        .t("dialog.download_engine.body")
+        .replace("{engine}", engine_short_name(id))
+        .replace("{license}", license)
+        .replace("{size}", &approx_mb.to_string())
+}
+
 /// Prompts the user before downloading any missing Tier 3 engine triggered from the context menu.
 fn confirm_missing_engines(
     paths: &[PathBuf],
@@ -226,15 +239,10 @@ fn confirm_missing_engines(
     let title = catalog.t("dialog.download_engine.title");
 
     for id in missing {
-        let approx_mb = statuses
-            .iter()
-            .find(|s| s.spec.id == id)
-            .map(|s| s.spec.approx_size_mb)
-            .unwrap_or(0);
-        let body = catalog
-            .t("dialog.download_engine.body")
-            .replace("{engine}", engine_short_name(id))
-            .replace("{size}", &approx_mb.to_string());
+        let spec = statuses.iter().find(|s| s.spec.id == id).map(|s| &s.spec);
+        let approx_mb = spec.map(|s| s.approx_size_mb).unwrap_or(0);
+        let license = spec.map(|s| s.license.as_str()).unwrap_or("third-party");
+        let body = format_download_engine_prompt(catalog, id, license, approx_mb);
         if !prompt_yes_no_dialog(&title, &body) {
             return false;
         }
@@ -762,6 +770,24 @@ mod tests {
         assert!(out_yaml.is_file());
         let text = std::fs::read_to_string(out_yaml).unwrap();
         assert!(text.contains("QuickConvert"));
+    }
+
+    #[test]
+    fn format_download_engine_prompt_includes_engine_license_and_size() {
+        let en = LocaleCatalog::resolve(LanguageMode::English, None);
+        let tr = LocaleCatalog::resolve(LanguageMode::Turkish, None);
+
+        let en_body = format_download_engine_prompt(&en, EngineId::Ffmpeg, "GPL-3.0", 35);
+        assert!(en_body.contains("FFmpeg"));
+        assert!(en_body.contains("GPL-3.0"));
+        assert!(en_body.contains("35"));
+        assert!(!en_body.contains("{license}"));
+
+        let tr_body = format_download_engine_prompt(&tr, EngineId::PdfRenderer, "GPL-2.0-or-later", 42);
+        assert!(tr_body.contains("Poppler"));
+        assert!(tr_body.contains("GPL-2.0-or-later"));
+        assert!(tr_body.contains("42"));
+        assert!(!tr_body.contains("{license}"));
     }
 
     #[test]

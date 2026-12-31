@@ -12,12 +12,12 @@ UpgradeBehavior: install
 ReleaseDate: 2026-12-31
 AppsAndFeaturesEntries:
 - DisplayName: QuickConvert
-  Publisher: QuickConvert Contributors
+  Publisher: Atalay Çelik
   ProductCode: '{8E4C7A2D-5F1B-4C9E-9A3D-2E6F8B1C4D7A}_is1'
   InstallerType: inno
 Installers:
 - Architecture: x64
   InstallerUrl: https://github.com/overflowd/QuickConvert/releases/download/v0.4.0/QuickConvert-Setup-0.4.0-x64.exe
-  InstallerSha256: CBF5B6CCFE521786E08426FC00B743654089D24BEB1E6C4931C14F985FE37887
+  InstallerSha256: 6C8D7F18D017B9D8021B204B640BDE769C79554F8DCDEF59AC532CE0C8543088
 ManifestType: installer
 ManifestVersion: 1.12.0

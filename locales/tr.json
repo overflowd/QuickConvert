@@ -113,5 +113,5 @@
   "notify.downloading": "Motor indiriliyor...",
   "notify.downloading_engine": "{engine} indiriliyor...",
   "dialog.download_engine.title": "QuickConvert",
-  "dialog.download_engine.body": "Bu dosyayı dönüştürmek için {engine} (~{size} MB, tek seferlik) indirilmesi gerekiyor.\n\nŞimdi indirilip devam edilsin mi?"
+  "dialog.download_engine.body": "Bu dosyayı dönüştürmek için üçüncü parti motor {engine} ({license}, ~{size} MB, tek seferlik) resmi dağıtım kaynağından indirilmesi gerekiyor.\n\nŞimdi indirilip devam edilsin mi?"
 }

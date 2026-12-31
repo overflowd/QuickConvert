@@ -66,7 +66,7 @@ Network access is used only when checking for app updates or downloading a missi
 | **Tier 1 — Built-in** | Pure Rust (`quickconvert.exe`) | Images (`JPG/PNG/WebP/BMP/GIF/TIFF/ICO/SVG/AVIF out/→PDF`), `PDF→TXT`, `MD/HTML/TXT`, `JSON/YAML/CSV/XML`, `ZIP/7Z/TAR/TAR.GZ` | `0 MB` (included) |
 | **Tier 2 — Host OS** | Installed Microsoft Office (hidden COM) | `DOC ↔ DOCX`, `DOC/DOCX/XLS/XLSX/PPT/PPTX/ODT/ODS/ODP/RTF → PDF` | `0 MB` (uses existing Office) |
 | **Tier 3 — On-Demand** | FFmpeg `9.1` (GyanD/codexffmpeg) | Audio and video conversions | `~35 MB` (one-time) |
-| **Tier 3 — On-Demand** | LibreOffice Portable `26.8.3.1` (The Document Foundation) | Office/ODF/RTF fallback when MS Office is absent | `~359 MB` (one-time) |
+| **Tier 3 — On-Demand** | LibreOffice `26.8.3.1` (The Document Foundation) | Office/ODF/RTF fallback when MS Office is absent | `~359 MB` (one-time) |
 | **Tier 3 — On-Demand** | Poppler `26.09.0-0` (`pdftoppm`, poppler-windows) | `PDF → PNG / JPG / WebP` | `~42 MB` (one-time) |
 | **Tier 3 — On-Demand** | ImageMagick `7.1.2-37` (ImageMagick/ImageMagick) | `AVIF`, `HEIC/HEIF`, and `PSD` inputs | `~12 MB` (one-time) |
 
@@ -173,13 +173,13 @@ iscc installer\quickconvert.iss
 
 ## License & Third-Party Attributions
 
-QuickConvert is open-source software licensed under the [MIT License](LICENSE).
+QuickConvert is open-source software licensed under the [MIT License](LICENSE). License texts and copyright notices for all compiled Rust dependencies are bundled in [THIRD-PARTY-LICENSES.txt](THIRD-PARTY-LICENSES.txt).
 
-On-demand Tier 3 conversion engines are standalone third-party executables downloaded and invoked out-of-process under their respective licenses:
+On-demand Tier 3 conversion engines are standalone third-party executables (not bundled in QuickConvert installers or portable archives) downloaded directly from their official upstream releases on user confirmation and invoked out-of-process under their respective licenses:
 
 | Engine | Version | License |
 | --- | --- | --- |
 | **FFmpeg** | `9.1` | GPL-3.0 |
-| **LibreOffice Portable** | `26.8.3.1` | MPL-2.0 |
-| **Poppler (`pdftoppm`)** | `26.09.0-0` | GPL-2.0 |
-| **ImageMagick** | `7.1.2-37` | ImageMagick License |
+| **LibreOffice** | `26.8.3.1` | MPL-2.0 |
+| **Poppler (`pdftoppm`)** | `26.09.0-0` | GPL-2.0-or-later |
+| **ImageMagick** | `7.1.2-37` | ImageMagick License (bundles LGPL/GPL codec delegates) |

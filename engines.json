@@ -13,7 +13,7 @@
     },
     {
       "id": "libreoffice",
-      "display_name": "LibreOffice Portable",
+      "display_name": "LibreOffice",
       "version": "26.8.3.1",
       "url": "https://downloadarchive.documentfoundation.org/libreoffice/old/26.8.3.1/win/x86_64/LibreOffice_26.8.3.1_Win_x86-64.msi",
       "sha256": "0e6918c273eabbdbbd800ee0dacbbf130a14c13c2e4cec861b06dd59e015bf94",
@@ -29,7 +29,7 @@
       "sha256": "7a6f256a0ddf7536182246a5733331bf4677cbcc34f4663774947ad34556c8d0",
       "approx_size_mb": 42,
       "executable_rel_path": "poppler-26.09.0/Library/bin/pdftoppm.exe",
-      "license": "GPL-2.0"
+      "license": "GPL-2.0-or-later"
     },
     {
       "id": "imagemagick",
