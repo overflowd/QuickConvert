@@ -1,7 +1,7 @@
 # yaml-language-server: $schema=https://aka.ms/winget-manifest.installer.1.12.0.schema.json
 
 PackageIdentifier: overflowd.QuickConvert
-PackageVersion: 0.3.7
+PackageVersion: 0.4.0
 InstallerLocale: en-US
 MinimumOSVersion: 10.0.18362.0
 Platform:
@@ -9,7 +9,7 @@ Platform:
 InstallerType: inno
 Scope: user
 UpgradeBehavior: install
-ReleaseDate: 2026-12-30
+ReleaseDate: 2026-12-31
 AppsAndFeaturesEntries:
 - DisplayName: QuickConvert
   Publisher: QuickConvert Contributors
@@ -17,7 +17,7 @@ AppsAndFeaturesEntries:
   InstallerType: inno
 Installers:
 - Architecture: x64
-  InstallerUrl: https://github.com/overflowd/QuickConvert/releases/download/v0.3.7/QuickConvert-Setup-0.3.7-x64.exe
-  InstallerSha256: 76A1CF36E81E8123101F54A80A0840A6F676ACEB706BACBAEE33F6E577BEE028
+  InstallerUrl: https://github.com/overflowd/QuickConvert/releases/download/v0.4.0/QuickConvert-Setup-0.4.0-x64.exe
+  InstallerSha256: CBF5B6CCFE521786E08426FC00B743654089D24BEB1E6C4931C14F985FE37887
 ManifestType: installer
 ManifestVersion: 1.12.0
