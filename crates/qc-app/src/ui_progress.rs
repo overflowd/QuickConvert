@@ -2,6 +2,7 @@
 
 use crate::dwm;
 use crate::icons::{self, Icon};
+use crate::smooth_scroll::smooth_scroll;
 use crate::theme::{self, StatusDotKind};
 use crate::ui_settings::load_window_icon;
 use iced::futures::channel::mpsc as futures_mpsc;
@@ -468,11 +469,11 @@ impl ProgressApp {
             )
             .spacing(4);
 
-            let err_box = container(
+            let err_box = container(smooth_scroll(
                 scrollable(err_rows)
                     .height(Length::Fixed(64.0))
                     .style(theme::scrollable_style),
-            )
+            ))
             .padding([8, 10])
             .width(Length::Fill)
             .style(theme::error_box_style);

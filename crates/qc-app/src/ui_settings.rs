@@ -2,6 +2,7 @@
 
 use crate::dwm;
 use crate::icons::{self, Icon};
+use crate::smooth_scroll::smooth_scroll;
 use crate::theme::{self, StatusDotKind};
 use crate::{
     format_target_menu_label, sync_context_menu_if_registered, sync_context_menu_registry,
@@ -974,14 +975,16 @@ impl SettingsApp {
             SettingsTab::Engines => self.view_engines_tab(),
         };
 
-        let main_scroll = scrollable(
-            container(page_content)
-                .padding([20, 24])
-                .width(Length::Fill),
-        )
-        .height(Length::Fill)
-        .width(Length::Fill)
-        .style(theme::scrollable_style);
+        let main_scroll = smooth_scroll(
+            scrollable(
+                container(page_content)
+                    .padding([20, 24])
+                    .width(Length::Fill),
+            )
+            .height(Length::Fill)
+            .width(Length::Fill)
+            .style(theme::scrollable_style),
+        );
 
         let right_pane = container(column![
             main_scroll,

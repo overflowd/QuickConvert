@@ -3,6 +3,7 @@
 mod cli;
 mod dwm;
 mod icons;
+mod smooth_scroll;
 mod theme;
 mod ui_progress;
 mod ui_settings;
