@@ -245,7 +245,6 @@ where
                     let scrolled_or_active = synthetic_shell.is_event_captured();
                     let layout_invalid = synthetic_shell.is_layout_invalid();
                     let widgets_invalid = synthetic_shell.are_widgets_invalid();
-                    let redraw_req = synthetic_shell.redraw_request();
                     drop(synthetic_shell);
 
                     for msg in synthetic_messages {
@@ -257,7 +256,6 @@ where
                     if widgets_invalid {
                         shell.invalidate_widgets();
                     }
-                    shell.request_redraw_at(redraw_req);
 
                     if !scrolled_or_active {
                         state.clear();

@@ -12,7 +12,8 @@ path = "src/main.rs"
 qc-core = { path = "../qc-core" }
 qc-engines = { path = "../qc-engines" }
 qc-shell = { path = "../qc-shell" }
-iced = { version = "0.14", default-features = false, features = ["wgpu", "tiny-skia", "crisp", "svg", "smol", "advanced"] }
+iced = { version = "0.14", default-features = false, features = ["wgpu-bare", "tiny-skia", "crisp", "svg", "smol", "advanced"] }
+wgpu = { version = "27", default-features = false, features = ["std", "parking_lot", "gles", "wgsl"] }
 windows-sys = { version = "0.59", features = [
     "Win32_Foundation",
     "Win32_Graphics_Dwm",
