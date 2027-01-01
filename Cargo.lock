@@ -3309,7 +3309,7 @@ checksum = "d55d956fa96f5ec02be2e13af0e20391a5aa83d6a074e3ad368959d0fab299ea"
 
 [[package]]
 name = "qc-app"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "iced",
  "qc-core",
@@ -3321,7 +3321,7 @@ dependencies = [
 
 [[package]]
 name = "qc-core"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "serde",
  "serde_json",
@@ -3333,7 +3333,7 @@ dependencies = [
 
 [[package]]
 name = "qc-engines"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "csv",
  "flate2",
@@ -3361,7 +3361,7 @@ dependencies = [
 
 [[package]]
 name = "qc-shell"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "qc-core",
  "serde",

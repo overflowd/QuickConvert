@@ -13,7 +13,7 @@ use iced::widget::{
     button, checkbox, column, container, pick_list, progress_bar, row, scrollable, slider, space,
     text,
 };
-use iced::{clipboard, window, Alignment, Background, Border, Color, Element, Length, Size, Subscription, Task};
+use iced::{clipboard, window, Alignment, Color, Element, Length, Size, Subscription, Task};
 use qc_core::config::{AppConfig, LanguageMode, VideoPreset, VisibilityMode};
 use qc_core::converter::EngineId;
 use qc_core::format::{
@@ -1021,24 +1021,7 @@ impl SettingsApp {
                 theme::TEXT_MUTED
             };
 
-            let indicator = container(space().width(Length::Fixed(2.0)).height(Length::Fixed(16.0)))
-                .width(Length::Fixed(2.0))
-                .height(Length::Fixed(16.0))
-                .style(move |_t| container::Style {
-                    background: if selected {
-                        Some(Background::Color(theme::ACCENT))
-                    } else {
-                        None
-                    },
-                    border: Border {
-                        radius: 1.0.into(),
-                        ..Default::default()
-                    },
-                    ..Default::default()
-                });
-
             let row_body = row![
-                indicator,
                 icons::icon(icon_kind, 15.0, icon_color),
                 text(self.catalog.t(key))
                     .font(if selected {
